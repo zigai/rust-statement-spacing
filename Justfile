@@ -54,7 +54,7 @@ build:
 
 # Install the cargo-statement-spacing executable to ~/.cargo/bin
 install: && (report-install env("CARGO_INSTALL_ROOT", env("CARGO_HOME", home_directory() / ".cargo")) / "bin/cargo-statement-spacing")
-    cargo install --locked --path crates/cli --force
+    cargo +"$(rustup show active-toolchain | cut -d' ' -f1)" install --locked --path crates/cli --force
 
 # Build API documentation and reject rustdoc warnings
 docs-check:
