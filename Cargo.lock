@@ -110,7 +110,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cargo-statement-spacing"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "globset",
@@ -546,14 +546,14 @@ dependencies = [
 
 [[package]]
 name = "rust-statement-spacing-core"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "rust-statement-spacing-syntax"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "ra_ap_syntax",
  "rust-statement-spacing-core",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "source-policy"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "ra_ap_syntax",
 ]
