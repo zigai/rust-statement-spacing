@@ -12,6 +12,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
+
+WORKSPACE_MANIFEST = Path(__file__).resolve().parents[4] / "Cargo.toml"
+WORKSPACE = tomllib.loads(WORKSPACE_MANIFEST.read_text())["workspace"]
+LIBRARY_VERSION = WORKSPACE["package"]["version"]
 
 args = sys.argv[1:]
 if args and args[0].startswith("+"):
@@ -133,7 +138,7 @@ elif args[0] == "dylint":
         handshake = {
             "schema": 1,
             "library": "statement_spacing",
-            "version": "0.1.0",
+            "version": LIBRARY_VERSION,
             "compiler": "rustc test-double\ncommit-hash: test-double\n",
             "run_id": os.environ["STATEMENT_SPACING_RUN_ID"],
             "files": list(map(str, checked_sources)),
