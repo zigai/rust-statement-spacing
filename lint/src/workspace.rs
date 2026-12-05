@@ -39,17 +39,20 @@ impl Workspace {
         }
         self.include_generated
             || !source.lines().take(20).any(|line| {
-                let lower = line.to_ascii_lowercase();
-                lower.contains("@generated")
-                    || lower.contains("do not edit")
-                    || lower.contains("automatically generated")
+                ["@generated", "do not edit", "automatically generated"]
+                    .iter()
+                    .any(|marker| {
+                        line.as_bytes()
+                            .windows(marker.len())
+                            .any(|window| window.eq_ignore_ascii_case(marker.as_bytes()))
+                    })
             })
     }
 }
 
 pub(crate) fn root() -> PathBuf {
     if let Some(root) = std::env::var_os("STATEMENT_SPACING_WORKSPACE") {
-        return PathBuf::from(root);
+        return canonical(Path::new(&root));
     }
     let start = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
@@ -75,5 +78,17 @@ pub(crate) fn root() -> PathBuf {
 }
 
 pub(crate) fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // Verbatim prefixes would never match the CLI's workspace paths, which
+    // drop them the same way.
+    #[cfg(windows)]
+    if let Some(text) = resolved.to_str() {
+        if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{share}"));
+        }
+        if let Some(local) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(local);
+        }
+    }
+    resolved
 }

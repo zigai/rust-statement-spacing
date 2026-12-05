@@ -2,9 +2,11 @@
 //! Native transactional Cargo subcommand for rustfmt-verified Dylint fixes.
 
 mod baseline;
+mod cache;
 mod cargo;
 mod diff;
 mod protocol;
+mod replica;
 mod report;
 mod transaction;
 mod workflow;
@@ -134,6 +136,11 @@ pub(crate) struct Options {
     pub(crate) max_snapshot_mib: u64,
     #[arg(long, action = clap::ArgAction::Append, help = "Omit a workspace-relative file or directory from verification snapshots (repeatable; no globs)")]
     pub(crate) snapshot_exclude: Vec<String>,
+    #[arg(
+        long,
+        help = "Bypass verification and replica caches and force a fresh compiler run"
+    )]
+    pub(crate) no_cache: bool,
 }
 
 fn main() -> ExitCode {

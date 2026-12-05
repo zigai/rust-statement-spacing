@@ -1,5 +1,8 @@
 #![cfg_attr(windows, allow(unsafe_code))]
-use crate::protocol::{LintResult, MAX_JSON_BYTES, collect_edits};
+use crate::cache::{self, Plan, ProbeContext};
+use crate::protocol::{
+    Collector, Diagnostics, LintResult, MAX_JSON_BYTES, handshake_compiler, handshake_identity,
+};
 use crate::workflow::Driver;
 use crate::workspace::{canonical, digest, relative_path};
 use crate::{Result, VERSION, failure, failure_with_source};
@@ -13,14 +16,15 @@ use std::env;
 use std::error::Error as StdError;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
+use std::future::poll_fn;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::result::Result as StdResult;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -39,7 +43,20 @@ impl Display for Interrupted {
 
 impl StdError for Interrupted {}
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static CANCELLATION: Mutex<Cancellation> = Mutex::new(Cancellation {
+    interrupted: false,
+    waiter: None,
+});
+
+struct Cancellation {
+    interrupted: bool,
+    waiter: Option<Waker>,
+}
+
+fn cancellation_state() -> MutexGuard<'static, Cancellation> {
+    return CANCELLATION.lock().unwrap_or_else(PoisonError::into_inner);
+}
+
 static EXECUTOR: LazyLock<StdResult<Executor, String>> = LazyLock::new(new_executor);
 
 // The CLI owns this process-lifetime runtime and its single signal listener.
@@ -60,7 +77,15 @@ fn new_executor() -> StdResult<Executor, String> {
 
         runtime.spawn(async {
             while signal::ctrl_c().await.is_ok() {
-                INTERRUPTED.store(true, Ordering::Relaxed);
+                let waiter = {
+                    let mut state = cancellation_state();
+                    state.interrupted = true;
+
+                    state.waiter.take()
+                };
+                if let Some(waiter) = waiter {
+                    waiter.wake();
+                }
             }
         })
     };
@@ -84,7 +109,7 @@ pub(crate) fn setup_cancellation() -> Result<()> {
 }
 
 fn interrupted() -> bool {
-    return INTERRUPTED.load(Ordering::Relaxed);
+    return cancellation_state().interrupted;
 }
 
 pub(crate) fn check_interrupted() -> Result<()> {
@@ -95,9 +120,67 @@ pub(crate) fn check_interrupted() -> Result<()> {
 }
 
 async fn cancellation() {
-    return while !interrupted() {
-        time::sleep(Duration::from_millis(10)).await;
-    };
+    poll_fn(|context| {
+        let mut state = cancellation_state();
+        if state.interrupted {
+            return Poll::Ready(());
+        }
+
+        state.waiter = Some(context.waker().clone());
+        return Poll::Pending;
+    })
+    .await;
+}
+
+pub(crate) fn lint_target(metadata: &Value) -> Result<PathBuf> {
+    let directory = metadata
+        .get("target_directory")
+        .and_then(Value::as_str)
+        .ok_or_else(|| return failure("cargo metadata did not report a target directory"))?;
+
+    return Ok(Path::new(directory).join("statement-spacing"));
+}
+
+const LINT_REPOSITORY: &str = "https://github.com/zigai/rust-statement-spacing";
+
+const GIT_ENVIRONMENT: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+];
+
+#[derive(Clone)]
+pub(crate) enum Library {
+    Binary(PathBuf),
+    Source { path: PathBuf, relocate: bool },
+    Metadata,
+    Git,
+}
+
+enum Attempt {
+    Verified(Box<LintResult>),
+    Stale,
+}
+
+fn random_hex() -> Result<String> {
+    let mut random = [0_u8; 24];
+    random_bytes(&mut random)?;
+
+    let mut text = String::with_capacity(48);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in random {
+        if let (Some(&hi), Some(&lo)) = (
+            HEX.get(usize::from(byte >> 4)),
+            HEX.get(usize::from(byte & 15)),
+        ) {
+            text.push(char::from(hi));
+            text.push(char::from(lo));
+        }
+    }
+    return Ok(text);
 }
 
 pub(crate) struct RunResult {
@@ -329,7 +412,7 @@ impl Driver {
         &mut self,
         args: Vec<String>,
         cwd: &Path,
-        env: Option<&BTreeMap<String, String>>,
+        env: Option<&BTreeMap<String, Option<String>>>,
         require_success: bool,
     ) -> Result<RunResult> {
         let executor = executor()?;
@@ -368,8 +451,12 @@ impl Driver {
             #[cfg(unix)]
             command.process_group(0);
 
-            if let Some(env) = env {
-                command.envs(env);
+            for (name, value) in env.into_iter().flatten() {
+                if let Some(value) = value {
+                    command.env(name, value);
+                } else {
+                    command.env_remove(name);
+                }
             }
 
             let mut child = command
@@ -418,6 +505,8 @@ impl Driver {
                     result = &mut communication => Some(result),
                     () = time::sleep(Duration::from_secs(self.options.timeout)) => None,
                 };
+
+                cancellation_state().waiter = None;
 
                 if let Some(result) = outcome {
                     result
@@ -643,22 +732,73 @@ impl Driver {
         return Ok(());
     }
 
-    pub(crate) fn lint_target(&mut self, root: &Path) -> Result<PathBuf> {
+    pub(crate) fn metadata(&mut self, root: &Path, locked: bool) -> Result<Value> {
         let mut args = self.formatter_cargo();
+        args.extend(["metadata".into(), "--no-deps".into()]);
+
+        if locked {
+            args.push("--locked".into());
+        }
+
         args.extend([
-            "metadata".into(),
-            "--no-deps".into(),
             "--format-version=1".into(),
             "--manifest-path".into(),
             root.join("Cargo.toml").to_string_lossy().into_owned(),
         ]);
-        let metadata: Value = serde_json::from_str(&self.run(args, root, None, true)?.stdout)?;
-        let directory = metadata
-            .get("target_directory")
-            .and_then(Value::as_str)
-            .ok_or_else(|| return failure("cargo metadata did not report a target directory"))?;
 
-        return Ok(Path::new(directory).join("statement-spacing"));
+        return Ok(serde_json::from_str(
+            &self.run(args, root, None, true)?.stdout,
+        )?);
+    }
+
+    /// Resolves the lint library once per run, so every compiler run and the
+    /// cache key describe the same library.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a selected library path cannot be resolved.
+    pub(crate) fn resolve_library(&self, root: &Path) -> Result<Library> {
+        if let Some(library) = &self.options.library_path {
+            let library = canonical(Path::new(library))?;
+
+            return Ok(prebuilt_library(&library).map_or(
+                Library::Source {
+                    path: library,
+                    relocate: true,
+                },
+                Library::Binary,
+            ));
+        }
+
+        if has_dylint_metadata(&root.join("Cargo.toml")) {
+            return Ok(Library::Metadata);
+        }
+
+        // Cargo Dylint runs in the workspace root, so a relative selection
+        // resolves there, whichever directory the CLI was started from.
+        let env_path = env::var_os("STATEMENT_SPACING_LINT_PATH")
+            .or_else(|| return env::var_os("STATEMENT_SPACING_LIBRARY_PATH"))
+            .map(|path| return canonical(&root.join(path)))
+            .transpose()?;
+
+        let local_lint = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .map(|p| return p.join("lint"))
+            .filter(|p| return p.join("Cargo.toml").is_file());
+
+        let Some(path) = env_path.or(local_lint) else {
+            return Ok(Library::Git);
+        };
+        let path = canonical(&path)?;
+
+        if let Some(prebuilt) = prebuilt_library(&path) {
+            return Ok(Library::Binary(prebuilt));
+        }
+        return Ok(Library::Source {
+            path,
+            relocate: false,
+        });
     }
 
     pub(crate) fn lint(
@@ -668,87 +808,137 @@ impl Driver {
         target: &Path,
         label: &str,
         original_root: &Path,
+        packages: &BTreeSet<&str>,
+        cache: Option<&ProbeContext<'_>>,
     ) -> Result<LintResult> {
-        let probes = temporary.join(format!("{label}-probes"));
-        fs::create_dir_all(&probes)?;
+        if let Some(cache) = cache {
+            let attempt = self.lint_once(
+                root,
+                &temporary.join(format!("{label}-probes")),
+                target,
+                label,
+                original_root,
+                packages,
+                Some(cache),
+            )?;
 
-        let mut random = [0_u8; 24];
-        random_bytes(&mut random)?;
+            if let Attempt::Verified(result) = attempt {
+                return Ok(*result);
+            }
 
-        let mut nonce = String::with_capacity(48);
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for byte in random {
-            if let (Some(&hi), Some(&lo)) = (
-                HEX.get(usize::from(byte >> 4)),
-                HEX.get(usize::from(byte & 15)),
-            ) {
-                nonce.push(char::from(hi));
-                nonce.push(char::from(lo));
+            // A reused unit lacks a valid cached probe, so its findings are
+            // unknown: discard the store and rerun every unit under a run id
+            // Cargo has not seen, which seeds probes for the next pass.
+            cache.store.advance()?;
+
+            let attempt = self.lint_once(
+                root,
+                &temporary.join(format!("{label}-retry-probes")),
+                target,
+                label,
+                original_root,
+                packages,
+                Some(cache),
+            )?;
+
+            if let Attempt::Verified(result) = attempt {
+                return Ok(*result);
             }
         }
 
-        let mut env = BTreeMap::<String, String>::new();
+        let probes = if cache.is_some() {
+            temporary.join(format!("{label}-uncached-probes"))
+        } else {
+            temporary.join(format!("{label}-probes"))
+        };
+        return match self.lint_once(root, &probes, target, label, original_root, packages, None)? {
+            Attempt::Verified(result) => Ok(*result),
+            Attempt::Stale => Err(failure(
+                "statement_spacing reused cached results without a probe cache",
+            )),
+        };
+    }
+
+    fn lint_once(
+        &mut self,
+        root: &Path,
+        probes: &Path,
+        target: &Path,
+        label: &str,
+        original_root: &Path,
+        packages: &BTreeSet<&str>,
+        cache: Option<&ProbeContext<'_>>,
+    ) -> Result<Attempt> {
+        fs::create_dir_all(probes)?;
+
+        let invocation = random_hex()?;
+        let run_id = cache.map_or_else(
+            || return invocation.clone(),
+            |cache| return cache.store.run_id(),
+        );
+
+        let mut env = BTreeMap::<String, Option<String>>::new();
         env.extend([
             (
                 "STATEMENT_SPACING_WORKSPACE".into(),
-                root.to_string_lossy().into_owned(),
+                Some(root.to_string_lossy().into_owned()),
             ),
-            ("STATEMENT_SPACING_RUN_ID".into(), nonce.clone()),
+            ("STATEMENT_SPACING_RUN_ID".into(), Some(run_id.clone())),
+            (
+                "STATEMENT_SPACING_INVOCATION_ID".into(),
+                Some(invocation.clone()),
+            ),
             (
                 "STATEMENT_SPACING_PROBE_DIR".into(),
-                probes.to_string_lossy().into_owned(),
+                Some(probes.to_string_lossy().into_owned()),
             ),
             (
                 "CARGO_TARGET_DIR".into(),
-                target.to_string_lossy().into_owned(),
+                Some(target.to_string_lossy().into_owned()),
             ),
-            ("CARGO_TERM_COLOR".into(), "never".into()),
+            ("CARGO_TERM_COLOR".into(), Some("never".into())),
         ]);
 
         if self.options.offline {
-            env.insert("CARGO_NET_OFFLINE".into(), "true".into());
+            env.insert("CARGO_NET_OFFLINE".into(), Some("true".into()));
         }
 
+        // Ambient Git overrides would let build scripts in the replica reach
+        // the original repository instead of the replica's private one.
+        if root != original_root {
+            for name in GIT_ENVIRONMENT {
+                env.insert(name.into(), None);
+            }
+        }
+
+        let library = self
+            .library
+            .clone()
+            .ok_or_else(|| return failure("the lint library was not resolved"))?;
+
         let mut args = vec![self.options.cargo.clone(), "dylint".into()];
-        if let Some(library) = &self.options.library_path {
-            let library = canonical(Path::new(library))?;
-
-            if let Some(prebuilt) = prebuilt_library(&library) {
-                args.extend(["--lib-path".into(), prebuilt.to_string_lossy().into_owned()]);
-            } else {
-                let library = library.strip_prefix(original_root).map_or_else(
-                    |_| return library.clone(),
-                    |relative| return root.join(relative),
-                );
-                args.extend(["--path".into(), library.to_string_lossy().into_owned()]);
+        match library {
+            Library::Binary(path) => {
+                args.extend(["--lib-path".into(), path.to_string_lossy().into_owned()]);
             }
-        } else if has_dylint_metadata(&root.join("Cargo.toml")) {
-            args.push("--all".into());
-        } else {
-            let env_path = env::var_os("STATEMENT_SPACING_LINT_PATH")
-                .or_else(|| return env::var_os("STATEMENT_SPACING_LIBRARY_PATH"))
-                .map(PathBuf::from);
-
-            let local_lint = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(Path::parent)
-                .map(|p| return p.join("lint"))
-                .filter(|p| return p.join("Cargo.toml").is_file());
-
-            if let Some(path) = env_path.or(local_lint) {
-                if let Some(prebuilt) = prebuilt_library(&path) {
-                    args.extend(["--lib-path".into(), prebuilt.to_string_lossy().into_owned()]);
+            Library::Source { path, relocate } => {
+                let path = if relocate {
+                    path.strip_prefix(original_root).map_or_else(
+                        |_| return path.clone(),
+                        |relative| return root.join(relative),
+                    )
                 } else {
-                    args.extend(["--path".into(), path.to_string_lossy().into_owned()]);
-                }
-            } else {
-                args.extend([
-                    "--git".into(),
-                    "https://github.com/zigai/rust-statement-spacing".into(),
-                    "--pattern".into(),
-                    "lint".into(),
-                ]);
+                    path
+                };
+                args.extend(["--path".into(), path.to_string_lossy().into_owned()]);
             }
+            Library::Metadata => args.push("--all".into()),
+            Library::Git => args.extend([
+                "--git".into(),
+                LINT_REPOSITORY.into(),
+                "--pattern".into(),
+                "lint".into(),
+            ]),
         }
 
         let binary_identity = args
@@ -774,8 +964,15 @@ impl Driver {
             self.set_report("library_binary", identity.clone());
         }
 
+        if packages.is_empty() {
+            args.push("--workspace".into());
+        } else {
+            for package in packages {
+                args.extend(["-p".into(), (*package).into()]);
+            }
+        }
+
         args.extend([
-            "--workspace".into(),
             "--".into(),
             "--all-targets".into(),
             "--locked".into(),
@@ -815,15 +1012,32 @@ impl Driver {
             }
         }
 
-        let (findings, edits, errors) = collect_edits(root, &result.stdout)?;
-        if !errors.is_empty() {
+        let mut collector = Collector::new(
+            root,
+            label == "initial" && root != original_root,
+            cache.map(|cache| return &cache.store.members),
+        );
+        collector.read(&result.stdout)?;
+
+        // Without every unit identified, skipped units cannot be accounted for.
+        if cache.is_some() && collector.malformed_units() {
+            return Ok(Attempt::Stale);
+        }
+
+        if !collector.errors().is_empty() {
             return Err(failure(format!(
                 "compilation produced non-statement_spacing errors: {}",
-                errors.into_iter().take(5).collect::<Vec<_>>().join("; ")
+                collector
+                    .errors()
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
             )));
         }
 
-        let mut paths = fs::read_dir(&probes)?
+        let mut paths = fs::read_dir(probes)?
             .map(|entry| return entry.map(|entry| return entry.path()))
             .collect::<io::Result<Vec<_>>>()?;
         paths.retain(|path| {
@@ -842,42 +1056,42 @@ impl Driver {
             }
 
             let data: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+            self.accept_handshake(&data, &run_id)?;
+            handshakes.push(data);
+        }
 
-            if data.get("schema").and_then(Value::as_i64) != Some(1)
-                || data.get("library").and_then(Value::as_str) != Some("statement_spacing")
-                || data.get("version").and_then(Value::as_str) != Some(VERSION)
-                || data.get("run_id").and_then(Value::as_str) != Some(&nonce)
-            {
-                return Err(failure(
-                    "Dylint handshake identity or run nonce did not match",
-                ));
-            }
+        let fresh_count = handshakes.len();
+        let mut update = None;
 
-            let compiler = data
-                .get("compiler")
-                .and_then(Value::as_str)
-                .filter(|value| {
-                    return value.starts_with("rustc ") && value.contains("commit-hash:");
-                })
-                .ok_or_else(|| {
-                    return failure(
-                        "Dylint handshake lacks compiler identity; rebuild the lint library",
-                    );
-                })?;
-
-            let library_identity = json!({"version": VERSION, "compiler": compiler});
-            if self
+        if let Some(cache) = cache {
+            let compiler = self
                 .report
                 .get("library")
-                .is_some_and(|previous| return previous != &library_identity)
-            {
-                return Err(failure(
-                    "Dylint library identity changed between compiler runs",
-                ));
-            }
+                .and_then(|library| return library.get("compiler"))
+                .and_then(Value::as_str);
 
-            self.set_report("library", library_identity);
-            handshakes.push(data);
+            match cache::plan(
+                cache,
+                root,
+                collector.units(),
+                &handshakes,
+                &invocation,
+                compiler,
+                packages.is_empty(),
+            )? {
+                Plan::Stale => return Ok(Attempt::Stale),
+                Plan::Ready {
+                    reused,
+                    update: planned,
+                } => {
+                    for data in &reused {
+                        self.accept_handshake(data, &run_id)?;
+                    }
+
+                    handshakes.extend(reused);
+                    update = planned;
+                }
+            }
         }
 
         if handshakes.is_empty() {
@@ -886,6 +1100,32 @@ impl Driver {
                 tail(&result.stderr)
             )));
         }
+
+        for data in handshakes.get(fresh_count..).unwrap_or_default() {
+            for diagnostic in data
+                .get("diagnostics")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice)
+            {
+                if collector.replay(diagnostic).is_err() {
+                    return Ok(Attempt::Stale);
+                }
+            }
+        }
+
+        // An aborted or failed build skipped units, so neither tier may keep it.
+        let cacheable = cache::run_cacheable(
+            result.code,
+            collector.build_succeeded(),
+            collector.malformed_units(),
+            &handshakes,
+        );
+
+        let Diagnostics {
+            findings,
+            edits,
+            artifacts,
+        } = collector.finish()?;
 
         if result.code != 0 && findings.is_empty() {
             return Err(failure(format!(
@@ -898,7 +1138,7 @@ impl Driver {
         let mut token_hashes = BTreeMap::new();
         let mut skipped_boundaries = 0_u64;
 
-        for data in handshakes {
+        for data in &handshakes {
             let hashes = data
                 .get("token_hashes")
                 .and_then(Value::as_object)
@@ -919,12 +1159,7 @@ impl Driver {
                     let fingerprint = hashes
                         .get(name)
                         .and_then(Value::as_str)
-                        .filter(|value| {
-                            return value.len() == 64
-                                && value.bytes().all(|byte| {
-                                    return byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-                                });
-                        })
+                        .filter(|value| return cache::is_digest(value))
                         .ok_or_else(|| {
                             return failure(format!(
                                 "invalid/missing source token fingerprint for {relative}"
@@ -965,13 +1200,43 @@ impl Driver {
                 "a suggested edit lacks a checked source token fingerprint",
             ));
         }
-        return Ok(LintResult {
+        return Ok(Attempt::Verified(Box::new(LintResult {
             findings,
             edits,
             checked_files: files.into_iter().collect(),
+            artifacts,
+            run_id,
             skipped_boundaries,
+            cacheable,
             token_hashes,
-        });
+            pending_probes: update.filter(|_| return cacheable),
+        })));
+    }
+
+    fn accept_handshake(&mut self, data: &Value, run_id: &str) -> Result<()> {
+        if !handshake_identity(data, run_id) {
+            return Err(failure(
+                "Dylint handshake identity or run nonce did not match",
+            ));
+        }
+
+        let compiler = handshake_compiler(data).ok_or_else(|| {
+            return failure("Dylint handshake lacks compiler identity; rebuild the lint library");
+        })?;
+
+        let library_identity = json!({"version": VERSION, "compiler": compiler});
+        if self
+            .report
+            .get("library")
+            .is_some_and(|previous| return previous != &library_identity)
+        {
+            return Err(failure(
+                "Dylint library identity changed between compiler runs",
+            ));
+        }
+
+        self.set_report("library", library_identity);
+        return Ok(());
     }
 }
 

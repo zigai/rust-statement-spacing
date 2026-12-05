@@ -1,21 +1,22 @@
+use crate::protocol::MAX_JSON_BYTES;
 use crate::{Result, failure, failure_with_source};
 use globset::{GlobBuilder, GlobMatcher};
 #[cfg(unix)]
 use rustix::fs::{Mode, OFlags, open};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 #[cfg(windows)]
 use std::os::windows::fs::symlink_file;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::str;
+use std::{str, thread};
 
 const IGNORED_DIRS: [&str; 6] = [
     ".git",
@@ -219,7 +220,7 @@ impl GitIgnoreStack {
         return Ok(());
     }
 
-    pub(crate) fn push_dir(&mut self, root: &Path, dir: &Path) {
+    fn push_dir(&mut self, root: &Path, dir: &Path) {
         let Ok(relative) = dir.strip_prefix(root) else {
             return;
         };
@@ -247,21 +248,22 @@ impl GitIgnoreStack {
         return ignored;
     }
 
-    pub(crate) fn is_path_or_parent_ignored(&self, relative: &Path) -> bool {
+    fn is_path_or_parent_ignored(&self, root: &Path, relative: &Path) -> Result<bool> {
+        let mut stack = self.clone();
         let mut current = PathBuf::new();
-        let components: Vec<_> = relative.components().collect();
+        let mut components = relative.components().peekable();
 
-        for (i, component) in components.iter().enumerate() {
+        while let Some(component) = components.next() {
+            let directory = root.join(&current);
+            assert_no_symlink(root, &directory)?;
+            stack.push_dir(root, &directory);
             current.push(component);
-
-            let is_dir = i + 1 < components.len();
-
-            if self.is_ignored(&current, is_dir) {
-                return true;
+            if stack.is_ignored(&current, components.peek().is_some()) {
+                return Ok(true);
             }
         }
 
-        return false;
+        return Ok(false);
     }
 }
 
@@ -280,8 +282,7 @@ fn git(args: &[&OsStr]) -> Result<String> {
 pub(crate) struct Repository {
     common_dir: PathBuf,
     prefix: PathBuf,
-    branch: Option<String>,
-    commit: Option<String>,
+    head: String,
 }
 
 impl Repository {
@@ -292,6 +293,8 @@ impl Repository {
                 "--path-format=absolute",
                 "--git-common-dir",
                 "--show-prefix",
+                "--git-path",
+                "HEAD",
             ])
             .current_dir(root)
             .output()?;
@@ -315,19 +318,38 @@ impl Repository {
                 .ok_or_else(|| return failure("missing Git common directory"))?,
         );
         let prefix = PathBuf::from(lines.next().unwrap_or_default());
-        let head = |args: &[&str]| -> Result<Option<String>> {
-            let output = Command::new("git").args(args).current_dir(root).output()?;
-            return Ok(output
-                .status
-                .success()
-                .then(|| return String::from_utf8_lossy(&output.stdout).trim().to_owned()));
+        let head_path = lines
+            .next()
+            .ok_or_else(|| return failure("missing Git HEAD path"))?;
+        let stored_head = fs::read_to_string(head_path)?;
+        let head = if stored_head.trim_end() == "ref: refs/heads/.invalid" {
+            // Reftable repositories keep the actual HEAD in the table, not in this file.
+            let symbolic = Command::new("git")
+                .args(["symbolic-ref", "--quiet", "HEAD"])
+                .current_dir(root)
+                .output()?;
+
+            if symbolic.status.success() {
+                format!("ref: {}", str::from_utf8(&symbolic.stdout)?.trim_end())
+            } else {
+                git(&[
+                    "-C".as_ref(),
+                    root.as_os_str(),
+                    "rev-parse".as_ref(),
+                    "--verify".as_ref(),
+                    "HEAD^{commit}".as_ref(),
+                ])?
+                .trim_end()
+                .to_owned()
+            }
+        } else {
+            stored_head.trim_end().to_owned()
         };
 
         return Ok(Some(Self {
             common_dir,
             prefix,
-            branch: head(&["symbolic-ref", "--quiet", "HEAD"])?,
-            commit: head(&["rev-parse", "--quiet", "--verify", "HEAD^{commit}"])?,
+            head,
         }));
     }
 
@@ -338,37 +360,37 @@ impl Repository {
     // Build scripts may run any Git command in the replica. A shared clone reads
     // the original objects, but its refs, index, config, and hooks are private.
     pub(crate) fn clone_for(&self, checkout: &Path, git_dir: &Path) -> Result<()> {
+        let mut hooks = OsString::from("core.hooksPath=");
+        hooks.push(git_dir.join("hooks"));
         git(&[
             "clone".as_ref(),
             "--bare".as_ref(),
             "--shared".as_ref(),
             "--quiet".as_ref(),
+            "--config".as_ref(),
+            hooks.as_os_str(),
             "--".as_ref(),
             self.common_dir.as_os_str(),
             git_dir.as_os_str(),
         ])?;
 
-        let hooks = git_dir.join("hooks");
         let private = |args: &[&OsStr]| -> Result<String> {
             return git(&[&["--git-dir".as_ref(), git_dir.as_os_str()], args].concat());
         };
         private(&["remote".as_ref(), "remove".as_ref(), "origin".as_ref()])?;
         private(&["config".as_ref(), "core.bare".as_ref(), "false".as_ref()])?;
-        private(&[
-            "config".as_ref(),
-            "core.hooksPath".as_ref(),
-            hooks.as_os_str(),
-        ])?;
 
-        if let Some(branch) = &self.branch {
-            private(&["symbolic-ref".as_ref(), "HEAD".as_ref(), branch.as_ref()])?;
-        } else if let Some(commit) = &self.commit {
-            private(&[
-                "update-ref".as_ref(),
-                "--no-deref".as_ref(),
-                "HEAD".as_ref(),
-                commit.as_ref(),
-            ])?;
+        if fs::read_to_string(git_dir.join("HEAD"))?.trim_end() != self.head {
+            if let Some(branch) = self.head.strip_prefix("ref: ") {
+                private(&["symbolic-ref".as_ref(), "HEAD".as_ref(), branch.as_ref()])?;
+            } else {
+                private(&[
+                    "update-ref".as_ref(),
+                    "--no-deref".as_ref(),
+                    "HEAD".as_ref(),
+                    self.head.as_ref(),
+                ])?;
+            }
         }
 
         let mut link = OsString::from("gitdir: ");
@@ -487,28 +509,25 @@ pub(crate) fn assert_no_symlink(root: &Path, path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
+fn open_regular(path: &Path) -> Result<File> {
     let descriptor = open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
 
-    let mut file = File::from(descriptor);
+    let file = File::from(descriptor);
     if !file.metadata()?.is_file() {
         return Err(failure(format!(
             "non-regular workspace file is not supported: {}",
             path.display()
         )));
     }
-
-    let mut data = Vec::new();
-    io::copy(&mut file, &mut data)?;
-    return Ok(data);
+    return Ok(file);
 }
 
 #[cfg(windows)]
-pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
+fn open_regular(path: &Path) -> Result<File> {
     let info = fs::symlink_metadata(path)?;
     if info.file_type().is_symlink() {
         return Err(failure(format!(
@@ -522,9 +541,12 @@ pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
             path.display()
         )));
     }
-    let mut file = File::open(path)?;
+    return Ok(File::open(path)?);
+}
+
+pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    io::copy(&mut file, &mut data)?;
+    open_regular(path)?.read_to_end(&mut data)?;
     return Ok(data);
 }
 
@@ -565,7 +587,7 @@ fn file_link(
         }) || exclusions
             .iter()
             .any(|excluded| return relative.starts_with(excluded))
-            || gitignores.is_path_or_parent_ignored(&relative)
+            || gitignores.is_path_or_parent_ignored(root, &relative)?
         {
             return Err(failure(format!(
                 "symlink targets excluded path: {}",
@@ -600,22 +622,119 @@ fn file_link(
     )));
 }
 
+struct ScanFile {
+    path: PathBuf,
+    name: String,
+    state: FileState,
+}
+
+enum ScanVisit {
+    Directory(PathBuf),
+    Leave(usize),
+}
+
+fn file_chunks<T, F>(files: &mut [T], process: F) -> Result<()>
+where
+    T: Send,
+    F: Fn(&mut [T]) -> Result<()> + Sync,
+{
+    let workers = if files.len() >= 16 {
+        thread::available_parallelism().map_or(1, |count| return count.get().min(4))
+    } else {
+        1
+    };
+
+    if workers == 1 {
+        return process(files);
+    }
+
+    let chunk_size = files.len().div_ceil(workers);
+    return thread::scope(|scope| {
+        let tasks: Vec<_> = files
+            .chunks_mut(chunk_size)
+            .map(|chunk| return scope.spawn(|| return process(chunk)))
+            .collect();
+
+        let outcomes: Vec<_> = tasks
+            .into_iter()
+            .map(|task| {
+                return task
+                    .join()
+                    .map_err(|payload| {
+                        let message = payload
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| return payload.downcast_ref::<&str>().copied())
+                            .unwrap_or("unknown panic payload");
+                        return failure(format!("workspace file worker panicked: {message}"));
+                    })
+                    .and_then(|outcome| return outcome);
+            })
+            .collect();
+        return outcomes.into_iter().collect();
+    });
+}
+
+fn stream_regular(
+    path: &Path,
+    expected_size: u64,
+    buffer: &mut [u8],
+    mut destination: impl Write,
+) -> Result<String> {
+    let mut file = open_regular(path)?;
+    let mut hash = Sha256::new();
+    let mut total = 0;
+
+    loop {
+        let read = match file.read(buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        total += read as u64;
+        if total > expected_size {
+            break;
+        }
+
+        let bytes = buffer
+            .get(..read)
+            .ok_or_else(|| return failure("invalid workspace file read length"))?;
+        hash.update(bytes);
+        destination.write_all(bytes)?;
+    }
+
+    if total != expected_size {
+        return Err(failure(format!(
+            "file changed during snapshot: {}",
+            path.display()
+        )));
+    }
+    return Ok(format!("{:x}", hash.finalize()));
+}
+
 pub(crate) fn scan(
     root: &Path,
     limit: u64,
     exclusions: &[PathBuf],
     sources: &GitIgnoreStack,
+    validate_manifests: bool,
 ) -> Result<Snapshot> {
-    let mut result = BTreeMap::new();
+    let mut files = Vec::new();
     let mut total = 0_u64;
     let mut gitignores = sources.clone();
-    gitignores.push_dir(root, root);
 
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        if directory != root {
-            gitignores.push_dir(root, &directory);
-        }
+    let mut pending = vec![ScanVisit::Directory(root.to_path_buf())];
+    while let Some(visit) = pending.pop() {
+        let directory = match visit {
+            ScanVisit::Directory(directory) => directory,
+            ScanVisit::Leave(depth) => {
+                gitignores.ignores.truncate(depth);
+                continue;
+            }
+        };
+        pending.push(ScanVisit::Leave(gitignores.ignores.len()));
+        gitignores.push_dir(root, &directory);
 
         let mut entries = fs::read_dir(&directory)?.collect::<io::Result<Vec<_>>>()?;
         entries.sort_by_key(fs::DirEntry::file_name);
@@ -643,12 +762,19 @@ pub(crate) fn scan(
             }
 
             if is_dir {
-                pending.push(path);
+                pending.push(ScanVisit::Directory(path));
                 continue;
             }
 
             let link = if info.file_type().is_symlink() {
-                Some(file_link(root, &path, exclusions, &gitignores)?)
+                if validate_manifests && name == "Cargo.toml" {
+                    return Err(failure(format!(
+                        "Cargo manifest cannot be a symlink: {}",
+                        path.display()
+                    )));
+                }
+
+                Some(file_link(root, &path, exclusions, sources)?)
             } else {
                 None
             };
@@ -676,36 +802,57 @@ pub(crate) fn scan(
                     );
                 })?;
 
-            let data = match &link {
-                Some(target) => target.as_os_str().as_encoded_bytes().to_vec(),
-                None => read_regular(&path)?,
-            };
-
-            if link.is_none() && data.len() as u64 != info.len() {
-                return Err(failure(format!(
-                    "file changed during snapshot: {}",
-                    path.display()
-                )));
-            }
-
-            let relative = path.strip_prefix(root)?;
             let name = relative
                 .to_str()
                 .ok_or_else(|| return failure("workspace path is not UTF-8"))?
                 .replace('\\', "/");
-            result.insert(
-                name,
-                FileState {
-                    digest: digest(&data),
-                    mode: file_mode(&info),
-                    size: data.len() as u64,
-                    link,
+
+            let (digest, size) = link.as_ref().map_or_else(
+                || return (String::new(), info.len()),
+                |target| {
+                    let bytes = target.as_os_str().as_encoded_bytes();
+                    return (digest(bytes), bytes.len() as u64);
                 },
             );
+            files.push(ScanFile {
+                path,
+                name,
+                state: FileState {
+                    digest,
+                    mode: file_mode(&info),
+                    size,
+                    link,
+                },
+            });
         }
     }
 
-    return Ok(result);
+    file_chunks(&mut files, |chunk| {
+        let mut buffer = vec![0; 64 * 1024];
+        for file in chunk {
+            if file.state.link.is_some() {
+                continue;
+            }
+
+            file.state.digest = if validate_manifests
+                && file.path.file_name() == Some("Cargo.toml".as_ref())
+            {
+                let mut bytes = Vec::new();
+                let hash = stream_regular(&file.path, file.state.size, &mut buffer, &mut bytes)?;
+                validate_manifest(&file.path, &bytes)?;
+                hash
+            } else {
+                stream_regular(&file.path, file.state.size, &mut buffer, io::sink())?
+            };
+        }
+
+        return Ok(());
+    })?;
+
+    return Ok(files
+        .into_iter()
+        .map(|file| return (file.name, file.state))
+        .collect());
 }
 
 pub(crate) fn assert_snapshot(
@@ -715,7 +862,7 @@ pub(crate) fn assert_snapshot(
     exclusions: &[PathBuf],
     sources: &GitIgnoreStack,
 ) -> Result<()> {
-    let actual = scan(root, limit, exclusions, sources)?;
+    let actual = scan(root, limit, exclusions, sources, false)?;
 
     if actual == *expected {
         return Ok(());
@@ -742,6 +889,25 @@ pub(crate) fn assert_snapshot(
     )));
 }
 
+fn verify_copy_parent(root: &Path, parent: &Path, verified: &mut HashSet<PathBuf>) -> Result<()> {
+    let unverified: Vec<_> = parent
+        .ancestors()
+        .take_while(|directory| return !verified.contains(*directory))
+        .collect();
+    for directory in unverified.into_iter().rev() {
+        let info = fs::symlink_metadata(root.join(directory))?;
+        if !info.is_dir() {
+            return Err(failure(format!(
+                "workspace directory changed while copying: {}",
+                directory.display()
+            )));
+        }
+
+        verified.insert(directory.to_path_buf());
+    }
+    return Ok(());
+}
+
 pub(crate) fn copy_snapshot(
     root: &Path,
     replica: &Path,
@@ -756,84 +922,111 @@ pub(crate) fn copy_snapshot(
         )));
     }
 
-    let mut gitignores = sources.clone();
-    gitignores.push_dir(root, root);
-
     fs::create_dir_all(replica)?;
-    for (name, state) in files {
-        let source = root.join(name);
-        let data = if let Some(link) = &state.link {
-            let parent = source
-                .parent()
-                .ok_or_else(|| return failure("symlink has no parent"))?;
 
-            assert_no_symlink(root, parent)?;
-            if file_link(root, &source, exclusions, &gitignores)? != *link {
+    let mut verified = HashSet::from([PathBuf::new()]);
+    let mut created = HashSet::from([PathBuf::new()]);
+    let mut regular = Vec::new();
+
+    for (name, state) in files {
+        let relative = safe_relative(name)?;
+        let parent = relative
+            .parent()
+            .ok_or_else(|| return failure("replica file has no parent"))?;
+        verify_copy_parent(root, parent, &mut verified)?;
+        if created.insert(parent.to_path_buf()) {
+            fs::create_dir_all(replica.join(parent))?;
+        }
+
+        if let Some(link) = &state.link {
+            if file_link(root, &root.join(&relative), exclusions, sources)? != *link {
                 return Err(failure(format!("source changed while copying: {name}")));
             }
 
-            link.as_os_str().as_encoded_bytes().to_vec()
-        } else {
-            assert_no_symlink(root, &source)?;
-
-            read_regular(&source)?
-        };
-
-        if digest(&data) != state.digest {
-            return Err(failure(format!("source changed while copying: {name}")));
-        }
-
-        let destination = replica.join(name);
-        let parent = destination
-            .parent()
-            .ok_or_else(|| return failure("replica file has no parent"))?;
-
-        fs::create_dir_all(parent)?;
-
-        if let Some(link) = &state.link {
+            let destination = replica.join(&relative);
             #[cfg(unix)]
             symlink(link, destination)?;
             #[cfg(windows)]
             symlink_file(link, destination)?;
         } else {
-            fs::write(&destination, data)?;
-            #[cfg(unix)]
-            fs::set_permissions(destination, fs::Permissions::from_mode(state.mode))?;
+            regular.push((relative, state));
         }
     }
 
-    return Ok(());
+    return file_chunks(&mut regular, |chunk| {
+        let mut buffer = vec![0; 64 * 1024];
+        for (relative, state) in chunk {
+            let destination = replica.join(&*relative);
+            let output = File::create_new(&destination)?;
+            let hash = stream_regular(&root.join(&*relative), state.size, &mut buffer, &output)?;
+            if hash != state.digest {
+                return Err(failure(format!(
+                    "source changed while copying: {}",
+                    relative.display()
+                )));
+            }
+
+            #[cfg(unix)]
+            output.set_permissions(fs::Permissions::from_mode(state.mode))?;
+        }
+
+        return Ok(());
+    });
 }
 
-pub(crate) fn reject_ancestor_config(root: &Path) -> Result<()> {
-    // Cargo reads $CARGO_HOME/config.toml for every workspace, so the verified copy inherits it too.
-    let cargo_home = env::var_os("CARGO_HOME")
+const INHERITED_CONFIG: [&str; 4] = [
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    ".cargo/config",
+    ".cargo/config.toml",
+];
+
+/// The directory Cargo reads its user-level configuration from.
+pub(crate) fn cargo_home() -> Option<PathBuf> {
+    return env::var_os("CARGO_HOME")
         .filter(|path| return !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            return env::var_os("HOME").map(|home| return PathBuf::from(home).join(".cargo"));
-        })
-        .and_then(|path| return fs::canonicalize(path).ok());
+            #[cfg(windows)]
+            let home = env::var_os("USERPROFILE");
+            #[cfg(not(windows))]
+            let home = env::var_os("HOME");
+            return home.map(|home| return PathBuf::from(home).join(".cargo"));
+        });
+}
 
-    for parent in root.ancestors().skip(1) {
-        for name in [
-            "rustfmt.toml",
-            ".rustfmt.toml",
-            ".cargo/config",
-            ".cargo/config.toml",
-        ] {
+/// Finds configuration in `directory` or an ancestor that Cargo or rustfmt
+/// run below it would inherit, and with `git`, a repository Git would find.
+pub(crate) fn inherited_config(directory: &Path, git: bool) -> Option<PathBuf> {
+    // Cargo reads $CARGO_HOME/config.toml for every workspace, so the verified copy inherits it too.
+    let cargo_home = cargo_home().and_then(|path| return fs::canonicalize(path).ok());
+    let git = git.then_some(".git");
+
+    for parent in directory.ancestors() {
+        for name in INHERITED_CONFIG.into_iter().chain(git) {
             let candidate = parent.join(name);
             let in_cargo_home = name.starts_with(".cargo/")
                 && cargo_home.is_some()
                 && fs::canonicalize(parent.join(".cargo")).ok() == cargo_home;
 
-            if candidate.exists() && !in_cargo_home {
-                return Err(failure(format!(
-                    "inherited configuration outside workspace is not relocatable: {}. Put this configuration in the workspace before using verified mode.",
-                    candidate.display()
-                )));
+            if fs::symlink_metadata(&candidate).is_ok() && !in_cargo_home {
+                return Some(candidate);
             }
         }
+    }
+
+    return None;
+}
+
+pub(crate) fn reject_ancestor_config(root: &Path) -> Result<()> {
+    if let Some(candidate) = root
+        .parent()
+        .and_then(|parent| return inherited_config(parent, false))
+    {
+        return Err(failure(format!(
+            "inherited configuration outside workspace is not relocatable: {}. Put this configuration in the workspace before using verified mode.",
+            candidate.display()
+        )));
     }
 
     if let Some(rustfmt) = env::var_os("RUSTFMT")
@@ -845,7 +1038,85 @@ pub(crate) fn reject_ancestor_config(root: &Path) -> Result<()> {
     return Ok(());
 }
 
-pub(crate) fn validate_metadata(root: &Path, metadata: &Value) -> Result<()> {
+pub(crate) struct PackageScopes {
+    names: BTreeMap<PathBuf, String>,
+}
+
+impl PackageScopes {
+    pub(crate) fn len(&self) -> usize {
+        return self.names.len();
+    }
+
+    pub(crate) fn owner(&self, path: &Path) -> Option<&str> {
+        return path
+            .ancestors()
+            .skip(1)
+            .find_map(|dir| return self.names.get(dir).map(String::as_str));
+    }
+
+    pub(crate) fn covers_compiler_inputs(
+        &self,
+        root: &Path,
+        artifacts: &[Value],
+        run_id: &str,
+    ) -> Option<()> {
+        let mut compiled = BTreeSet::new();
+        for artifact in artifacts {
+            let manifest = Path::new(artifact.get("manifest_path")?.as_str()?);
+            let owner = self.owner(manifest.strip_prefix(root).ok()?)?;
+            let dep_info = compiler_dep_info(artifact, run_id)?;
+            let (_, inputs) = dep_info.lines().next()?.split_once(": ")?;
+
+            // Escaped or continued Makefile paths are not safe to split on spaces.
+            if inputs.contains(['\\', '\t', '$', '#']) {
+                return None;
+            }
+
+            for input in inputs.split_ascii_whitespace() {
+                let path = canonical(&root.join(input)).ok()?;
+
+                if let Ok(relative) = path.strip_prefix(root)
+                    && self.owner(relative) != Some(owner)
+                {
+                    return None;
+                }
+            }
+
+            compiled.insert(owner);
+        }
+        return (compiled.len() == self.len()).then_some(());
+    }
+}
+
+fn compiler_dep_info(artifact: &Value, run_id: &str) -> Option<String> {
+    if artifact.get("fresh")?.as_bool()? {
+        return None;
+    }
+
+    let [metadata] = artifact.get("filenames")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let metadata = Path::new(metadata.as_str()?);
+
+    if !metadata.is_absolute() || metadata.extension()? != "rmeta" {
+        return None;
+    }
+
+    let stem = metadata.file_stem()?.to_str()?.strip_prefix("lib")?;
+    let path = metadata.with_file_name(format!("{stem}.d"));
+    let mut contents = String::new();
+    open_regular(&path)
+        .ok()?
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_string(&mut contents)
+        .ok()?;
+    let contains_nonce = contents.lines().any(|line| {
+        return line.strip_prefix("# env-dep:STATEMENT_SPACING_RUN_ID=") == Some(run_id);
+    });
+    return (contents.len() as u64 <= MAX_JSON_BYTES && contains_nonce).then_some(contents);
+}
+
+pub(crate) fn validate_metadata(root: &Path, metadata: &Value) -> Result<Option<PackageScopes>> {
     let text = |value: &Value| {
         return value
             .as_str()
@@ -869,6 +1140,12 @@ pub(crate) fn validate_metadata(root: &Path, metadata: &Value) -> Result<()> {
         .ok_or_else(|| return failure("malformed Cargo metadata"))?;
 
     let mut found = false;
+    let mut separate = members.len() > 1 && packages.len() == members.len();
+    let mut scopes = PackageScopes {
+        names: BTreeMap::new(),
+    };
+
+    let mut targets = Vec::new();
 
     for package in packages
         .iter()
@@ -876,18 +1153,48 @@ pub(crate) fn validate_metadata(root: &Path, metadata: &Value) -> Result<()> {
     {
         found = true;
 
-        relative_path(&root, Path::new(&text(&package["manifest_path"])?))?;
+        let (manifest, _) = relative_path(&root, Path::new(&text(&package["manifest_path"])?))?;
+        let parent = manifest
+            .parent()
+            .ok_or_else(|| return failure("Cargo manifest has no parent"))?;
+        let dir = parent.strip_prefix(&root)?;
+        let name = package["name"]
+            .as_str()
+            .filter(|name| return !name.is_empty());
+        if let Some(name) = name {
+            separate &= scopes
+                .names
+                .insert(dir.to_path_buf(), name.to_owned())
+                .is_none();
+        } else {
+            separate = false;
+        }
+
         for target in package["targets"]
             .as_array()
             .ok_or_else(|| return failure("malformed Cargo metadata"))?
         {
-            relative_path(&root, Path::new(&text(&target["src_path"])?))?;
+            let (path, _) = relative_path(&root, Path::new(&text(&target["src_path"])?))?;
+            separate &= path.starts_with(parent);
+            // Build scripts and proc macros can observe sources outside their package.
+            if target["kind"].as_array().is_some_and(|kinds| {
+                return kinds.iter().any(|kind| {
+                    return matches!(kind.as_str(), Some("custom-build" | "proc-macro"));
+                });
+            }) {
+                separate = false;
+            }
+
+            targets.push((name, path.strip_prefix(&root)?.to_path_buf()));
         }
 
-        for dependency in package["dependencies"]
+        let dependencies = package["dependencies"]
             .as_array()
-            .ok_or_else(|| return failure("malformed Cargo metadata"))?
-        {
+            .ok_or_else(|| return failure("malformed Cargo metadata"))?;
+        // Metadata without the dependency graph cannot rule out feature unification across members.
+        separate &= dependencies.is_empty();
+
+        for dependency in dependencies {
             if let Some(path) = dependency["path"]
                 .as_str()
                 .filter(|path| return !path.is_empty())
@@ -900,7 +1207,15 @@ pub(crate) fn validate_metadata(root: &Path, metadata: &Value) -> Result<()> {
     if !found {
         return Err(failure("the workspace has no compilable member packages"));
     }
-    return Ok(());
+
+    let unique_names = scopes.names.values().collect::<BTreeSet<_>>().len() == scopes.len();
+
+    return Ok((separate
+        && unique_names
+        && targets.iter().all(|(name, path)| {
+            return scopes.owner(path) == *name;
+        }))
+    .then_some(scopes));
 }
 
 fn validate_manifest_value(path: &Path, value: &toml::Value) -> Result<()> {
@@ -934,65 +1249,20 @@ fn validate_manifest_value(path: &Path, value: &toml::Value) -> Result<()> {
     return Ok(());
 }
 
-pub(crate) fn validate_manifest_paths(
-    root: &Path,
-    exclusions: &[PathBuf],
-    sources: &GitIgnoreStack,
-) -> Result<()> {
-    let mut pending = vec![root.to_path_buf()];
-    let mut gitignores = sources.clone();
-    gitignores.push_dir(root, root);
-
-    while let Some(directory) = pending.pop() {
-        if directory != root {
-            gitignores.push_dir(root, &directory);
-        }
-
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let path = entry.path();
-            let relative = path.strip_prefix(root)?;
-            if exclusions
-                .iter()
-                .any(|excluded| return relative.starts_with(excluded))
-            {
-                continue;
-            }
-
-            let kind = entry.file_type()?;
-            let is_dir = kind.is_dir();
-            if IGNORED_DIRS
-                .iter()
-                .any(|ignored| return entry.file_name() == *ignored)
-                || gitignores.is_ignored(relative, is_dir)
-            {
-                continue;
-            }
-
-            if is_dir {
-                pending.push(entry.path());
-            } else if entry.file_name() == "Cargo.toml" && !kind.is_dir() {
-                let path = entry.path();
-                let bytes = read_regular(&path)?;
-                let document = str::from_utf8(&bytes).map_err(|error| {
-                    return failure(format!(
-                        "invalid Cargo manifest {}: {error}",
-                        path.display()
-                    ));
-                })?;
-                let value = toml::from_str(document).map_err(|error| {
-                    return failure(format!(
-                        "invalid Cargo manifest {}: {error}",
-                        path.display()
-                    ));
-                })?;
-
-                validate_manifest_value(&path, &value)?;
-            }
-        }
-    }
-
-    return Ok(());
+fn validate_manifest(path: &Path, bytes: &[u8]) -> Result<()> {
+    let document = str::from_utf8(bytes).map_err(|error| {
+        return failure(format!(
+            "invalid Cargo manifest {}: {error}",
+            path.display()
+        ));
+    })?;
+    let value = toml::from_str(document).map_err(|error| {
+        return failure(format!(
+            "invalid Cargo manifest {}: {error}",
+            path.display()
+        ));
+    })?;
+    return validate_manifest_value(path, &value);
 }
 
 #[cfg(all(test, unix))]
@@ -1053,7 +1323,7 @@ mod tests {
         symlink("missing", root.join("vendor/DANGLING.md"))?;
 
         let sources = GitIgnoreStack::default();
-        let original = scan(&root, 1024, &[], &sources)?;
+        let original = scan(&root, 1024, &[], &sources, false)?;
         copy_snapshot(&root, &replica, &original, &[], &sources)?;
         assert_snapshot(&replica, &original, 1024, &[], &sources)?;
         assert_eq!(
@@ -1099,7 +1369,7 @@ mod tests {
             symlink(target, &link)?;
 
             assert!(
-                scan(&root, 1024, &[], &GitIgnoreStack::default()).is_err(),
+                scan(&root, 1024, &[], &GitIgnoreStack::default(), false).is_err(),
                 "accepted {target}"
             );
 
@@ -1134,9 +1404,9 @@ mod tests {
         let exclusions = vec![safe_relative("results")?];
 
         let sources = GitIgnoreStack::default();
-        assert!(scan(&root, 1024, &[], &sources).is_err());
+        assert!(scan(&root, 1024, &[], &sources, false).is_err());
 
-        let original = scan(&root, 1024, &exclusions, &sources)?;
+        let original = scan(&root, 1024, &exclusions, &sources, false)?;
         copy_snapshot(&root, &replica, &original, &exclusions, &sources)?;
         assert_eq!(
             fs::read_to_string(replica.join("results-kept/source.rs"))?,
@@ -1147,7 +1417,7 @@ mod tests {
         fs::write(root.join("results/new-output"), "not tracked")?;
         assert_snapshot(&root, &original, 1024, &exclusions, &sources)?;
         symlink("results/new-output", root.join("bypass"))?;
-        assert!(scan(&root, 1024, &exclusions, &sources).is_err());
+        assert!(scan(&root, 1024, &exclusions, &sources, false).is_err());
         return Ok(());
     }
 
@@ -1187,7 +1457,7 @@ mod tests {
         fs::write(root.join(".env.secret"), "SECRET_KEY=456")?;
 
         let sources = GitIgnoreStack::default();
-        let original = scan(&root, 1024 * 1024, &[], &sources)?;
+        let original = scan(&root, 1024 * 1024, &[], &sources, false)?;
         assert!(original.contains_key(".gitignore"));
         assert!(original.contains_key("src/lib.rs"));
         assert!(original.contains_key(".env.example"));
