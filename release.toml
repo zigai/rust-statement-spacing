@@ -1,0 +1,2 @@
+manifests = ["Cargo.toml", "lint/Cargo.toml"]
+verify = [["just", "lockcheck"], ["python3", "scripts/static_checks.py"]]

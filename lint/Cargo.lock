@@ -573,14 +573,14 @@ dependencies = [
 
 [[package]]
 name = "rust-statement-spacing-core"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "rust-statement-spacing-syntax"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "ra_ap_syntax",
  "rust-statement-spacing-core",
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "statement_spacing"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "dylint_linting",
  "globset",
