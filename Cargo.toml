@@ -4,7 +4,7 @@ members = ["crates/core", "crates/syntax", "crates/cli", "tools/source-policy"]
 exclude = ["lint", "fuzz", "tests/workspaces/basic"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -40,8 +40,8 @@ windows-sys = { version = "=0.59.0", features = [
     "Win32_System_Threading",
     "Win32_Security",
 ] }
-rust-statement-spacing-core = { path = "crates/core", version = "0.6.0" }
-rust-statement-spacing-syntax = { path = "crates/syntax", version = "0.6.0" }
+rust-statement-spacing-core = { path = "crates/core", version = "0.6.1" }
+rust-statement-spacing-syntax = { path = "crates/syntax", version = "0.6.1" }
 
 [workspace.lints.rust]
 future_incompatible = { level = "warn", priority = -1 }
