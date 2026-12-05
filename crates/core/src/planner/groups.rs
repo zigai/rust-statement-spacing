@@ -1,12 +1,12 @@
 //! Compact receiver operations connected through intervening local setup.
 
-use super::decisions::blocked;
+use super::decisions::{ListView, blocked};
 use crate::config::{Config, Expressions, Tail};
-use crate::model::{UnitKind, UnitList};
+use crate::model::UnitKind;
 use crate::relations::intersects;
 use std::collections::BTreeSet;
 
-pub(super) fn cohesive(config: &Config, list: &UnitList) -> Vec<bool> {
+pub(super) fn cohesive(config: &Config, list: &ListView<'_>) -> Vec<bool> {
     let mut compact = Vec::new();
 
     if config.grouping.expressions != Expressions::Related

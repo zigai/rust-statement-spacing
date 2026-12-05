@@ -1,21 +1,20 @@
 //! Mandatory joins and group-independent spacing constraints.
 
-use super::decisions::{Decision, blocked, enabled, join, optional_join, put, separate};
+use super::decisions::{Decision, ListView, blocked, enabled, join, optional_join, put, separate};
 use super::guard_pair;
 use super::visual;
 use crate::config::{Bindings, Config, Expressions, GuardChain, ImmediateCheck, Separation, Tail};
-use crate::model::{Form, ItemKind, Rule, RuleMask, StatementRole, UnitKind, UnitList};
+use crate::model::{Form, ItemKind, Rule, RuleMask, StatementRole, UnitKind};
 use crate::relations::{
-    Relationship, direct_producer, header_covered_by, intersects, merges_flows, outputs,
-    relationship,
+    Relationship, direct_producer, header_covered_by, intersects, intersects_outputs, merges_flows,
+    place_overlaps_outputs, relationship, set_overlaps_place,
 };
-use std::collections::BTreeSet;
 
 pub(super) fn apply(
     config: &Config,
     source: &str,
     global_rules: RuleMask,
-    list: &UnitList,
+    list: &ListView<'_>,
     cohesive: &[bool],
     decisions: &mut [Option<Decision>],
 ) {
@@ -297,11 +296,19 @@ pub(super) fn apply(
             );
         }
 
-        let mut step_places = outputs(&a.facts);
-
-        if config.exits.tail == Tail::Visual {
-            step_places.extend(a.facts.reads.iter().cloned());
-        }
+        // Under the visual policy, a step's own inputs also cover the exit.
+        let step_covers_exit_reads = || {
+            return !b.facts.reads.is_empty()
+                && b.facts.reads.iter().all(|read| {
+                    return place_overlaps_outputs(&a.facts, read, config.grouping.self_fields)
+                        || (config.exits.tail == Tail::Visual
+                            && set_overlaps_place(
+                                &a.facts.reads,
+                                read,
+                                config.grouping.self_fields,
+                            ));
+                });
+        };
 
         let passthrough = compact_exit
             && b.kind == UnitKind::Exit
@@ -312,12 +319,7 @@ pub(super) fn apply(
                         let body = text.trim();
                         return body.starts_with("return Error::")
                             || (!body.contains(['{', '[', '('])
-                                && (b.facts.reads.is_empty()
-                                    || header_covered_by(
-                                        &step_places,
-                                        &b.facts.reads,
-                                        config.grouping.self_fields,
-                                    )));
+                                && (b.facts.reads.is_empty() || step_covers_exit_reads()));
                     })));
 
         if passthrough {
@@ -348,11 +350,7 @@ pub(super) fn apply(
                 {
                     return false;
                 }
-                return header_covered_by(
-                    &step_places,
-                    &b.facts.reads,
-                    config.grouping.self_fields,
-                );
+                return step_covers_exit_reads();
             });
 
         if tail_call {
@@ -503,11 +501,7 @@ pub(super) fn apply(
                 || b.shape.form == Form::Macro)
             && (direct_producer(&a.facts, &b.facts, &config.grouping)
                 || (b.shape.form == Form::Macro
-                    && intersects(
-                        &outputs(&a.facts),
-                        &b.facts.reads,
-                        config.grouping.self_fields,
-                    ))
+                    && intersects_outputs(&a.facts, &b.facts.reads, config.grouping.self_fields))
                 || ((b.facts.known || b.shape.form == Form::Macro)
                     && config.grouping.shared_inputs
                     && intersects(
@@ -519,49 +513,34 @@ pub(super) fn apply(
         let visual_tail =
             config.exits.tail == Tail::Visual && visual::compact_tail(config, source, list, a, b);
 
-        let mut earlier = BTreeSet::new();
-        for unit in list.units.iter().take(i) {
-            earlier.extend(unit.facts.definitions.iter().cloned());
-        }
-
-        let echoes_input = a.shape.fallible
+        // Only the visual tail policy reads this, and only at an exit or tail
+        // boundary that no other attachment already decides.
+        let continues_step = config.exits.tail == Tail::Visual
+            && (b.kind == UnitKind::Exit || b.is_tail)
+            && !cleanup_exit
+            && !attached_exit
+            && !visual_tail
             && intersects(
                 &a.facts.definitions,
                 &b.facts.reads,
                 config.grouping.self_fields,
             )
-            && b.facts.reads.iter().any(|read| {
+            && !list.units.get(..i).is_some_and(|earlier| {
+                return merges_flows(&a.facts, &b.facts, earlier, config.grouping.self_fields);
+            })
+            && !(a.shape.fallible
+                && b.facts.reads.iter().any(|read| {
+                    return set_overlaps_place(&a.facts.reads, read, config.grouping.self_fields);
+                }))
+            && !(source.get(b.code_range.as_range()).is_some_and(|text| {
+                return text.trim_start().starts_with("return Err(") && text.contains('{');
+            }) && list.units.iter().any(|unit| {
                 return intersects(
-                    &a.facts.reads,
-                    &BTreeSet::from([read.clone()]),
+                    &unit.facts.definitions,
+                    &b.facts.reads,
                     config.grouping.self_fields,
                 );
-            });
-
-        let delegates =
-            intersects(
-                &a.facts.definitions,
-                &b.facts.reads,
-                config.grouping.self_fields,
-            ) && (merges_flows(&a.facts, &b.facts, &earlier, config.grouping.self_fields)
-                || echoes_input);
-
-        let failure_report = source.get(b.code_range.as_range()).is_some_and(|text| {
-            return text.trim_start().starts_with("return Err(") && text.contains('{');
-        }) && list.units.iter().any(|unit| {
-            return intersects(
-                &unit.facts.definitions,
-                &b.facts.reads,
-                config.grouping.self_fields,
-            );
-        });
-
-        let continues_step = intersects(
-            &a.facts.definitions,
-            &b.facts.reads,
-            config.grouping.self_fields,
-        ) && !failure_report
-            && !delegates;
+            }));
         let exit = b.kind == UnitKind::Exit
             && !cleanup_exit
             && !attached_exit
@@ -810,7 +789,7 @@ pub(super) fn normalize(
     config: &Config,
     source: &str,
     global_rules: RuleMask,
-    list: &UnitList,
+    list: &ListView<'_>,
     decisions: &mut [Option<Decision>],
 ) {
     if !config.grouping.join_related {
@@ -931,7 +910,7 @@ pub(super) fn normalize(
 
 pub(super) fn cap_blank_lines(
     global_rules: RuleMask,
-    list: &UnitList,
+    list: &ListView<'_>,
     decisions: &mut [Option<Decision>],
 ) {
     for i in 0..list.gaps.len() {

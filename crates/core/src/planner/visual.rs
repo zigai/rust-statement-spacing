@@ -1,11 +1,15 @@
 //! Visual phases constrained by syntax and affirmative compiler dependencies.
 
+use super::decisions::ListView;
 use crate::config::Config;
-use crate::model::{Form, Scope, StatementRole, Unit, UnitKind, UnitList};
+use crate::model::{Form, Scope, StatementRole, Unit, UnitKind};
 use crate::relations::{Relationship, header_covered_by, intersects, relationship};
-use std::collections::BTreeSet;
 
-pub(super) fn assertion_boundary(config: &Config, list: &UnitList, index: usize) -> Option<bool> {
+pub(super) fn assertion_boundary(
+    config: &Config,
+    list: &ListView<'_>,
+    index: usize,
+) -> Option<bool> {
     let a = list.units.get(index)?;
     let b = list.units.get(index + 1)?;
     let count = a.shape.test_statements?;
@@ -130,7 +134,7 @@ fn call_check(config: &Config, action: &Unit, check: &Unit) -> bool {
         );
 }
 
-fn fixture_preparation(config: &Config, list: &UnitList, index: usize) -> bool {
+fn fixture_preparation(config: &Config, list: &ListView<'_>, index: usize) -> bool {
     let following = list.units.iter().skip(index).take(5);
     let Some(check) = following
         .clone()
@@ -157,7 +161,7 @@ fn fixture_preparation(config: &Config, list: &UnitList, index: usize) -> bool {
         });
 }
 
-pub(super) fn validation_stages(list: &UnitList) -> bool {
+pub(super) fn validation_stages(list: &ListView<'_>) -> bool {
     return list
         .units
         .iter()
@@ -183,7 +187,7 @@ pub(super) fn guard_continuation(a: &Unit, b: &Unit) -> bool {
 pub(super) fn compact_tail(
     config: &Config,
     source: &str,
-    list: &UnitList,
+    list: &ListView<'_>,
     a: &Unit,
     b: &Unit,
 ) -> bool {
@@ -310,10 +314,24 @@ pub(super) fn is_validation_adapter(callee: &str) -> bool {
     );
 }
 
+// Same as searching for `!(`, `![`, or `!{` after deleting every `!=`, so
+// `!!=(` still matches.
 fn has_macro_bang(text: &str) -> bool {
-    return text.replace("!=", "").contains("!(")
-        || text.replace("!=", "").contains("![")
-        || text.replace("!=", "").contains("!{");
+    let mut bytes = text.bytes().peekable();
+    let mut after_bang = false;
+    while let Some(byte) = bytes.next() {
+        if byte == b'!' && bytes.peek() == Some(&b'=') {
+            bytes.next();
+            continue;
+        }
+
+        if after_bang && matches!(byte, b'(' | b'[' | b'{') {
+            return true;
+        }
+
+        after_bang = byte == b'!';
+    }
+    return false;
 }
 
 pub(super) fn bool_flag_run(source: &str, a: &Unit, b: &Unit) -> bool {
@@ -357,7 +375,7 @@ fn resource_pair(config: &Config, a: &Unit, b: &Unit) -> bool {
         );
 }
 
-fn sandwiched(config: &Config, list: &UnitList, index: usize) -> bool {
+fn sandwiched(config: &Config, list: &ListView<'_>, index: usize) -> bool {
     let Some(unit) = list.units.get(index) else {
         return false;
     };
@@ -378,6 +396,15 @@ fn sandwiched(config: &Config, list: &UnitList, index: usize) -> bool {
                 .take_while(|unit| return unit.kind == UnitKind::Expression)
                 .any(|after| return resource_pair(config, before, after));
         });
+}
+
+fn input_roots(unit: &Unit) -> impl Iterator<Item = &str> {
+    return unit
+        .facts
+        .reads
+        .iter()
+        .chain(&unit.facts.receivers)
+        .map(|place| return place.local.as_str());
 }
 
 fn same_string(source: &str, a: &Unit, b: &Unit) -> bool {
@@ -414,36 +441,39 @@ pub(super) fn related_join(config: &Config, source: &str, a: &Unit, b: &Unit) ->
                             .get(b.code_range.as_range())
                             .is_some_and(|text| return text.lines().count() <= 2))))))
         || ({
-            let short_pair = source
-                .get(a.code_range.as_range())
-                .is_some_and(|text| return !text.contains('\n'))
-                && source
-                    .get(b.code_range.as_range())
-                    .is_some_and(|text| return !text.contains('\n'));
-
-            let same_inputs = !b.facts.reads.is_empty()
-                && header_covered_by(&a.facts.reads, &b.facts.reads, config.grouping.self_fields);
-
-            let input_roots = |unit: &Unit| {
-                return unit
-                    .facts
-                    .reads
-                    .iter()
-                    .chain(unit.facts.receivers.iter())
-                    .map(|place| return place.local.clone())
-                    .collect::<BTreeSet<_>>();
+            let short_pair = || {
+                return source
+                    .get(a.code_range.as_range())
+                    .is_some_and(|text| return !text.contains('\n'))
+                    && source
+                        .get(b.code_range.as_range())
+                        .is_some_and(|text| return !text.contains('\n'));
             };
-            let root_shared = !input_roots(a).is_disjoint(&input_roots(b));
+
+            let same_inputs = || {
+                return !b.facts.reads.is_empty()
+                    && header_covered_by(
+                        &a.facts.reads,
+                        &b.facts.reads,
+                        config.grouping.self_fields,
+                    );
+            };
+
+            let root_shared = || {
+                return input_roots(a)
+                    .any(|left| return input_roots(b).any(|right| return left == right));
+            };
+
             let shared_operation = config.grouping.same_callee
                 && a.facts.direct_callees.iter().any(|callee| {
                     return !is_validation_adapter(callee)
                         && b.facts.direct_callees.contains(callee);
                 });
 
-            (short_pair || same_inputs || root_shared)
-                && (a.kind == UnitKind::Expression || a.kind.is_binding())
+            (a.kind == UnitKind::Expression || a.kind.is_binding())
                 && (b.kind == UnitKind::Expression || b.kind.is_binding())
                 && shared_operation
+                && (short_pair() || same_inputs() || root_shared())
         })
         || (short_a
             && short_b
@@ -471,7 +501,7 @@ pub(super) fn related_join(config: &Config, source: &str, a: &Unit, b: &Unit) ->
 pub(super) fn boundary(
     config: &Config,
     source: &str,
-    list: &UnitList,
+    list: &ListView<'_>,
     index: usize,
 ) -> Option<&'static str> {
     let (Some(a), Some(b)) = (list.units.get(index), list.units.get(index + 1)) else {
@@ -768,16 +798,6 @@ pub(super) fn boundary(
 
     if producer && a.facts.definitions.len() > 1 && b.kind.is_binding() && !text(b).contains('\n') {
         return None;
-    }
-
-    if multiline
-        && !produced_use
-        && !dispatch_refinement
-        && !bool_run
-        && !parallel_run
-        && !dispatch_run
-    {
-        return Some("separate a new phase after this multiline production");
     }
 
     if a.kind == UnitKind::Let

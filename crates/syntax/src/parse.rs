@@ -70,6 +70,22 @@ impl ParsedSource {
     pub fn token_fingerprint(&self) -> Vec<(String, String)> {
         return fingerprint(&self.root);
     }
+
+    /// Visits non-whitespace token kind names and text in source order without
+    /// allocating an intermediate token vector.
+    pub fn visit_tokens(&self, visitor: impl FnMut(&str, &str)) {
+        visit_root_tokens(&self.root, visitor);
+    }
+
+    /// Checks whether `candidate` parses cleanly for `edition` and has the
+    /// exact same non-whitespace token stream as this parsed source.
+    ///
+    /// # Errors
+    /// Rejects unsupported editions and syntax errors in `candidate`.
+    pub fn matches_candidate_tokens(&self, candidate: &str, edition: &str) -> Result<bool, String> {
+        let other = parse_root(candidate, edition)?;
+        return Ok(same_root_tokens(&self.root, &other));
+    }
 }
 
 /// Returns token kinds and exact text, excluding only whitespace tokens.
@@ -82,10 +98,19 @@ pub fn token_fingerprint(source: &str, edition: &str) -> Result<Vec<(String, Str
 }
 
 fn fingerprint(root: &SyntaxNode) -> Vec<(String, String)> {
-    let mut names = HashMap::new();
     let mut tokens = Vec::new();
+    visit_root_tokens(root, |kind, text| {
+        tokens.push((kind.to_owned(), text.to_owned()));
+    });
+
+    return tokens;
+}
+
+fn visit_root_tokens(root: &SyntaxNode, mut visitor: impl FnMut(&str, &str)) {
+    let mut names = HashMap::new();
     let green = root.green();
     let mut stack = vec![green.children()];
+
     while let Some(children) = stack.last_mut() {
         match children.next() {
             None => {
@@ -98,11 +123,61 @@ fn fingerprint(root: &SyntaxNode) -> Vec<(String, String)> {
                     let name: &String = names
                         .entry(kind)
                         .or_insert_with(|| return format!("{kind:?}"));
-                    tokens.push((name.clone(), token.text().to_owned()));
+
+                    visitor(name.as_str(), token.text());
                 }
             }
         }
     }
+}
 
-    return tokens;
+fn same_root_tokens(left: &SyntaxNode, right: &SyntaxNode) -> bool {
+    let left_green = left.green();
+    let right_green = right.green();
+
+    let mut left_stack = vec![left_green.children()];
+
+    let mut right_stack = vec![right_green.children()];
+
+    loop {
+        let left_next = loop {
+            let Some(children) = left_stack.last_mut() else {
+                break None;
+            };
+            match children.next() {
+                None => {
+                    left_stack.pop();
+                }
+                Some(NodeOrToken::Node(node)) => left_stack.push(node.children()),
+                Some(NodeOrToken::Token(token)) => {
+                    if SyntaxKind::from(token.kind().0) != SyntaxKind::WHITESPACE {
+                        break Some((token.kind().0, token.text()));
+                    }
+                }
+            }
+        };
+
+        let right_next = loop {
+            let Some(children) = right_stack.last_mut() else {
+                break None;
+            };
+            match children.next() {
+                None => {
+                    right_stack.pop();
+                }
+                Some(NodeOrToken::Node(node)) => right_stack.push(node.children()),
+                Some(NodeOrToken::Token(token)) => {
+                    if SyntaxKind::from(token.kind().0) != SyntaxKind::WHITESPACE {
+                        break Some((token.kind().0, token.text()));
+                    }
+                }
+            }
+        };
+
+        match (left_next, right_next) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
 }

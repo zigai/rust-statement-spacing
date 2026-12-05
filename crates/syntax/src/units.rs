@@ -154,11 +154,10 @@ pub(crate) fn is_deferred(node: &SyntaxNode) -> bool {
 /// Select written bodies without confusing a block-valued condition/scrutinee
 /// with the body. HIR desugaring is deliberately not used for this distinction.
 pub(crate) fn control_body_start(expression: &SyntaxNode) -> Option<usize> {
-    let expressions: Vec<_> = expression.children().filter(is_expression).collect();
     let body = match expression.kind() {
-        SyntaxKind::IF_EXPR => expressions.get(1).cloned(),
+        SyntaxKind::IF_EXPR => expression.children().filter(is_expression).nth(1),
         SyntaxKind::FOR_EXPR | SyntaxKind::WHILE_EXPR | SyntaxKind::LOOP_EXPR => {
-            expressions.last().cloned()
+            expression.children().filter(is_expression).last()
         }
         SyntaxKind::MATCH_EXPR => expression
             .children()
@@ -235,15 +234,15 @@ pub(crate) fn guard(expression: &SyntaxNode) -> bool {
     }
 
     let body_start = control_body_start(expression);
-    let blocks: Vec<_> = expression
-        .children()
-        .filter(|n| {
-            return n.kind() == SyntaxKind::BLOCK_EXPR
-                && body_start.is_some_and(|start| return range(n).start >= start);
-        })
-        .collect();
+    let mut blocks = expression.children().filter(|n| {
+        return n.kind() == SyntaxKind::BLOCK_EXPR
+            && body_start.is_some_and(|start| return range(n).start >= start);
+    });
+    let Some(first_block) = blocks.next() else {
+        return false;
+    };
 
-    if blocks.len() != 1 {
+    if blocks.next().is_some() {
         return false;
     }
 
@@ -255,22 +254,21 @@ pub(crate) fn guard(expression: &SyntaxNode) -> bool {
         return false;
     }
 
-    let Some(first_block) = blocks.first() else {
-        return false;
-    };
     let Some(list) = first_block
         .children()
         .find(|n| return n.kind() == SyntaxKind::STMT_LIST)
     else {
         return false;
     };
-
-    let units: Vec<_> = list.children().filter(is_unit).collect();
-    if !(1..=2).contains(&units.len()) {
+    let mut units = list.children().filter(is_unit);
+    let Some(first) = units.next() else {
         return false;
-    }
-    return units.last().is_some_and(|last| {
-        return unit_kind(last) == UnitKind::Exit
-            || expression_node(last).kind() == SyntaxKind::TRY_EXPR;
-    });
+    };
+    let last = match (units.next(), units.next()) {
+        (None, _) => first,
+        (Some(second), None) => second,
+        (Some(_), Some(_)) => return false,
+    };
+    return unit_kind(&last) == UnitKind::Exit
+        || expression_node(&last).kind() == SyntaxKind::TRY_EXPR;
 }

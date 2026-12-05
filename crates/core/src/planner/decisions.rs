@@ -1,6 +1,25 @@
 //! Boundary eligibility and priority arbitration shared by every planning phase.
 
-use crate::model::{Rule, RuleMask, Unit, UnitList};
+use crate::model::{Gap, Rule, RuleMask, Scope, Unit, UnitList};
+
+#[derive(Clone, Copy)]
+pub(super) struct ListView<'list> {
+    pub(super) units: &'list [Unit],
+    pub(super) gaps: &'list [Gap],
+    pub(super) executable_count: usize,
+    pub(super) scope: Scope,
+}
+
+impl<'list> ListView<'list> {
+    pub(super) fn new(list: &'list UnitList, gaps: &'list [Gap]) -> Self {
+        return Self {
+            units: &list.units,
+            gaps,
+            executable_count: list.executable_count,
+            scope: list.scope,
+        };
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Decision {
@@ -15,7 +34,7 @@ pub(super) fn enabled(global_rules: RuleMask, unit: &Unit, rule: Rule) -> bool {
     return global_rules.has(rule) && unit.enabled.has(rule);
 }
 
-pub(super) fn blocked(list: &UnitList, i: usize) -> bool {
+pub(super) fn blocked(list: &ListView<'_>, i: usize) -> bool {
     let Some(gap) = list.gaps.get(i) else {
         return true;
     };
@@ -37,7 +56,7 @@ pub(super) fn blocked(list: &UnitList, i: usize) -> bool {
 
 pub(super) fn put(
     global_rules: RuleMask,
-    list: &UnitList,
+    list: &ListView<'_>,
     decisions: &mut [Option<Decision>],
     i: usize,
     decision: Decision,
@@ -94,7 +113,7 @@ pub(super) fn mandatory_join(decision: &Decision) -> bool {
 }
 
 pub(super) fn effective_blank(
-    list: &UnitList,
+    list: &ListView<'_>,
     decisions: &[Option<Decision>],
     i: usize,
     normalize: bool,

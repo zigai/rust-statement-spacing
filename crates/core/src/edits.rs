@@ -23,11 +23,29 @@ pub struct Edit {
 /// expected text, and any edit containing non-whitespace bytes.
 pub fn apply_edits(source: &str, edits: &[Edit]) -> Result<String, String> {
     let sorted = validate_edits(source, edits)?;
-    let mut result = source.to_string();
-    for edit in sorted.into_iter().rev() {
-        result.replace_range(edit.range.as_range(), &edit.replacement);
+    let removed: usize = sorted.iter().map(|edit| return edit.expected.len()).sum();
+    let inserted: usize = sorted
+        .iter()
+        .map(|edit| return edit.replacement.len())
+        .sum();
+
+    let mut result = String::with_capacity(source.len() - removed + inserted);
+    let mut cursor = 0;
+
+    for edit in sorted {
+        let kept = source
+            .get(cursor..edit.range.start)
+            .ok_or("edit is outside source or splits a UTF-8 character")?;
+        result.push_str(kept);
+        result.push_str(&edit.replacement);
+        cursor = edit.range.end;
     }
 
+    result.push_str(
+        source
+            .get(cursor..)
+            .ok_or("edit is outside source or splits a UTF-8 character")?,
+    );
     return Ok(result);
 }
 

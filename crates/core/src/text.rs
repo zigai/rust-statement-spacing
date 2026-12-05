@@ -18,10 +18,21 @@ impl SourceText {
     /// Normalizes line endings and records the corresponding raw byte offsets.
     pub fn new(raw: String) -> Self {
         let bytes = raw.as_bytes();
-        let mut i = if raw.starts_with('\u{feff}') { 3 } else { 0 };
+        let has_bom = raw.starts_with('\u{feff}');
+        let saw_crlf = bytes.windows(2).any(|pair| return pair == b"\r\n");
+        if !has_bom && !saw_crlf {
+            return Self {
+                normalized: raw.clone(),
+                raw,
+                crlf: false,
+                mixed_newlines: false,
+                normalized_to_raw: Vec::new(),
+            };
+        }
+
+        let mut i = if has_bom { 3 } else { 0 };
 
         let mut map = Vec::with_capacity(bytes.len() + 1);
-        let mut saw_crlf = false;
         let mut saw_lf = false;
 
         while i < bytes.len() {
@@ -31,7 +42,6 @@ impl SourceText {
 
             if byte == Some(b'\r') && bytes.get(i + 1) == Some(&b'\n') {
                 i += 2;
-                saw_crlf = true;
             } else {
                 saw_lf |= byte == Some(b'\n');
                 i += 1;
@@ -56,11 +66,17 @@ impl SourceText {
 
     /// Maps a normalized byte offset to raw source, or returns `None` beyond EOF.
     pub fn raw_offset(&self, normalized: usize) -> Option<usize> {
+        if self.normalized_to_raw.is_empty() {
+            return (normalized <= self.raw.len()).then_some(normalized);
+        }
         return self.normalized_to_raw.get(normalized).copied();
     }
 
     /// Maps a raw offset, returning `None` for removed bytes or offsets beyond EOF.
     pub fn normalized_offset(&self, raw: usize) -> Option<usize> {
+        if self.normalized_to_raw.is_empty() {
+            return (raw <= self.raw.len()).then_some(raw);
+        }
         return self.normalized_to_raw.binary_search(&raw).ok();
     }
 

@@ -1,23 +1,23 @@
 //! Monotone setup-group splitting over the effective boundary layout.
 
 use super::decisions::{
-    Decision, blocked, effective_blank, enabled, join, mandatory_join, optional_join, put, separate,
+    Decision, ListView, blocked, effective_blank, enabled, join, mandatory_join, optional_join,
+    put, separate,
 };
 use super::guard_pair;
 use super::visual;
 use crate::config::{Bindings, Config, Expressions, GuardChain, Overflow, UseIn};
-use crate::model::{Form, Rule, RuleMask, Scope, Unit, UnitKind, UnitList};
+use crate::model::{Form, Rule, RuleMask, Scope, Unit, UnitKind};
 use crate::relations::{
-    Relationship, control_inputs, header_covered_by, intersects, outputs, relationship,
-    unique_feeder_before,
+    Relationship, control_inputs, has_outputs, header_covered_by, intersects, intersects_outputs,
+    relationship, set_overlaps_place, unique_feeder_before,
 };
-use std::collections::BTreeSet;
 
 pub(super) fn apply(
     config: &Config,
     source: &str,
     global_rules: RuleMask,
-    list: &UnitList,
+    list: &ListView<'_>,
     cohesive: &[bool],
     decisions: &mut [Option<Decision>],
 ) {
@@ -133,12 +133,13 @@ pub(super) fn apply(
                         && boundary == gap
                         && list.units.get(boundary).is_some_and(|before| {
                             return list.units.get(boundary + 1).is_some_and(|after| {
-                                let mut mutated = after.facts.writes.clone();
-                                mutated.extend(after.facts.mutating_receivers.iter().cloned());
-
                                 return intersects(
                                     &before.facts.definitions,
-                                    &mutated,
+                                    &after.facts.writes,
+                                    config.grouping.self_fields,
+                                ) || intersects(
+                                    &before.facts.definitions,
+                                    &after.facts.mutating_receivers,
                                     config.grouping.self_fields,
                                 );
                             });
@@ -207,7 +208,6 @@ pub(super) fn apply(
                     break;
                 }
 
-                let mut provided = outputs(&setup.facts);
                 // Initializing state that the control body updates is setup even
                 // when the update is nested or follows another statement. Only
                 // affirmative non-deferred mutation facts extend the read scope;
@@ -216,12 +216,15 @@ pub(super) fn apply(
                 let initializes_updated_state = config.grouping.expressions != Expressions::Strict
                     && (unit.facts.known || unit.shape.form == Form::Loop)
                     && config.grouping.use_in != UseIn::Header
-                    && (intersects(&provided, &unit.facts.writes, config.grouping.self_fields)
-                        || intersects(
-                            &provided,
-                            &unit.facts.mutating_receivers,
-                            config.grouping.self_fields,
-                        ));
+                    && (intersects_outputs(
+                        &setup.facts,
+                        &unit.facts.writes,
+                        config.grouping.self_fields,
+                    ) || intersects_outputs(
+                        &setup.facts,
+                        &unit.facts.mutating_receivers,
+                        config.grouping.self_fields,
+                    ));
 
                 // A bounded suffix of fresh accumulators belongs to the loop
                 // that fills it, even when earlier bindings form a larger group.
@@ -241,12 +244,6 @@ pub(super) fn apply(
                     accumulator_start = candidate;
                 }
 
-                if config.grouping.same_receiver {
-                    // Receiver-centred setup is a grouping heuristic, not a
-                    // claim that the called method mutates its receiver.
-                    provided.extend(setup.facts.receivers.clone());
-                }
-
                 // Unknown effects cannot prove a read relationship, but do not
                 // invalidate an independently resolved non-deferred mutation.
                 if !unit.facts.known && !initializes_updated_state {
@@ -255,19 +252,32 @@ pub(super) fn apply(
                 }
 
                 if !initializes_updated_state
-                    && !intersects(&provided, &needed, config.grouping.self_fields)
+                    && !needed.iter().any(|places| {
+                        // Receiver-centred setup is a grouping heuristic, not a
+                        // claim that the called method mutates its receiver.
+                        return intersects_outputs(
+                            &setup.facts,
+                            places,
+                            config.grouping.self_fields,
+                        ) || (config.grouping.same_receiver
+                            && intersects(
+                                &setup.facts.receivers,
+                                places,
+                                config.grouping.self_fields,
+                            ));
+                    })
                 {
                     break;
                 }
 
-                needed.extend(setup.facts.reads.clone());
+                needed.push(&setup.facts.reads);
                 accepted_start = candidate;
             }
 
             let unrelated_despite_unknown = unknown
                 && accepted_start == control
                 && gap_unit.facts.known
-                && outputs(&gap_unit.facts).is_empty()
+                && !has_outputs(&gap_unit.facts)
                 && gap_unit.facts.receivers.is_empty()
                 && unit.facts.captures.is_empty()
                 && !intersects(
@@ -442,7 +452,7 @@ fn attach_preparation(
     config: &Config,
     source: &str,
     global_rules: RuleMask,
-    list: &UnitList,
+    list: &ListView<'_>,
     decisions: &mut [Option<Decision>],
 ) {
     if config.grouping.overflow != Overflow::WholeGroup
@@ -510,7 +520,7 @@ fn attach_preparation(
     }
 }
 
-fn substantial_loop(config: &Config, list: &UnitList, unit: &Unit) -> bool {
+fn substantial_loop(config: &Config, list: &ListView<'_>, unit: &Unit) -> bool {
     return unit.shape.form == Form::Loop
         && unit
             .shape
@@ -522,7 +532,7 @@ fn substantial_loop(config: &Config, list: &UnitList, unit: &Unit) -> bool {
 
 fn split_accumulator_run(
     config: &Config,
-    list: &UnitList,
+    list: &ListView<'_>,
     unit: &Unit,
     run_len: usize,
     control: usize,
@@ -559,7 +569,7 @@ fn attach_accumulators(
     config: &Config,
     source: &str,
     global_rules: RuleMask,
-    list: &UnitList,
+    list: &ListView<'_>,
     cohesive: &[bool],
     decisions: &mut [Option<Decision>],
 ) {
@@ -629,16 +639,16 @@ fn attach_accumulators(
             && (unit.shape.form == Form::Loop
                 || control - start > 1
                 || list.units.get(start..control).is_some_and(|run| {
-                    let mut definitions = BTreeSet::new();
-                    for setup in run {
-                        definitions.extend(setup.facts.definitions.iter().cloned());
-                    }
-
-                    return header_covered_by(
-                        &definitions,
-                        &unit.facts.header_reads,
-                        config.grouping.self_fields,
-                    );
+                    return !unit.facts.header_reads.is_empty()
+                        && unit.facts.header_reads.iter().all(|read| {
+                            return run.iter().any(|setup| {
+                                return set_overlaps_place(
+                                    &setup.facts.definitions,
+                                    read,
+                                    config.grouping.self_fields,
+                                );
+                            });
+                        });
                 }));
 
         if attach {
@@ -697,7 +707,7 @@ fn attach_accumulators(
             });
 
         let prev_feeds_run =
-            start > 0 && unique_feeder_before(&list.units, start - 1, config.grouping.self_fields);
+            start > 0 && unique_feeder_before(list.units, start - 1, config.grouping.self_fields);
 
         if start > 0
             && !prev_is_accumulator

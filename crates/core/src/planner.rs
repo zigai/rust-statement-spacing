@@ -2,7 +2,7 @@
 
 use crate::config::{Config, GuardChain};
 use crate::edits::{Edit, blank_line_replacement, validate_edits};
-use crate::model::{ByteRange, Rule, RuleMask, SourceModel, Unit, UnitList};
+use crate::model::{ByteRange, Gap, Rule, RuleMask, SourceModel, Unit, UnitList};
 
 mod decisions;
 mod groups;
@@ -10,7 +10,7 @@ mod local;
 mod setup;
 mod visual;
 
-use decisions::{Decision, blocked};
+use decisions::{Decision, ListView, blocked};
 
 #[derive(Clone, Debug)]
 /// One spacing diagnostic, optionally accompanied by a safe whitespace edit.
@@ -55,7 +55,7 @@ fn build_decisions(
     config: &Config,
     source: &str,
     global_rules: RuleMask,
-    list: &UnitList,
+    list: &ListView<'_>,
 ) -> Vec<Option<Decision>> {
     let mut decisions = vec![None; list.gaps.len()];
     let cohesive = groups::cohesive(config, list);
@@ -80,14 +80,12 @@ fn build_decisions(
     return decisions;
 }
 
-fn with_decisions(list: &UnitList, decisions: &[Option<Decision>]) -> UnitList {
-    let mut fixed = list.clone();
-    for (gap, decision) in fixed.gaps.iter_mut().zip(decisions) {
-        if let Some(decision) = decision {
-            gap.blank_lines = decision.blanks;
-        }
-    }
-    return fixed;
+fn planned_blanks_differ(decisions: &[Option<Decision>], gaps: &[Gap]) -> bool {
+    return decisions.iter().zip(gaps).any(|(decision, gap)| {
+        return decision
+            .as_ref()
+            .is_some_and(|decision| return decision.blanks != gap.blank_lines);
+    });
 }
 
 // Rules read the blank lines they see, so a separator planned by one rule can
@@ -100,13 +98,31 @@ fn settled_decisions(
     global_rules: RuleMask,
     list: &UnitList,
 ) -> Result<Vec<Option<Decision>>, String> {
-    let mut decisions = build_decisions(config, source, global_rules, list);
+    let mut decisions = build_decisions(
+        config,
+        source,
+        global_rules,
+        &ListView::new(list, &list.gaps),
+    );
+
+    // Planning is deterministic, so a plan that keeps every gap is already stable.
+    if !planned_blanks_differ(&decisions, &list.gaps) {
+        return Ok(decisions);
+    }
+
+    let mut gaps = list.gaps.clone();
+
     for _ in 0..=list.gaps.len() {
-        let fixed = with_decisions(list, &decisions);
-        let next = build_decisions(config, source, global_rules, &fixed);
+        for (gap, decision) in gaps.iter_mut().zip(&decisions) {
+            if let Some(decision) = decision {
+                gap.blank_lines = decision.blanks;
+            }
+        }
+
+        let next = build_decisions(config, source, global_rules, &ListView::new(list, &gaps));
 
         let mut stable = true;
-        for ((slot, decision), gap) in decisions.iter_mut().zip(next).zip(&fixed.gaps) {
+        for ((slot, decision), gap) in decisions.iter_mut().zip(next).zip(&gaps) {
             if let Some(decision) = decision
                 && decision.blanks != gap.blank_lines
             {
@@ -139,9 +155,10 @@ pub fn plan(config: &Config, source: &str, model: &SourceModel) -> Result<Plan, 
         }
 
         let decisions = settled_decisions(config, source, global_rules, list)?;
+        let view = ListView::new(list, &list.gaps);
 
         for (i, decision) in decisions.iter().enumerate() {
-            if blocked(list, i) {
+            if blocked(&view, i) {
                 result.skipped_boundaries += 1;
             }
 

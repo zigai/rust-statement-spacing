@@ -1,12 +1,12 @@
 use crate::comments::classify_gap;
-use crate::protection::{Protection, inside_token_tree};
-use crate::semantics::SemanticIndex;
+use crate::protection::Protection;
+use crate::semantics::{PreparedSemantics, SemanticIndex};
 use crate::shape;
 use crate::units::{
     code_range, control_body_start, expression_node, guard, immediate_body_first, is_deferred,
     is_expression, is_item, is_unit, range, unit_kind,
 };
-use ra_ap_syntax::{AstNode, SyntaxKind, SyntaxNode, ast};
+use ra_ap_syntax::{AstNode, SyntaxKind, SyntaxNode, WalkEvent, ast};
 use rust_statement_spacing_core::edits::is_trivia;
 use rust_statement_spacing_core::{
     ByteRange, Facts, ItemKind, Rule, RuleMask, Shape, SourceModel, StatementRole, Unit, UnitKind,
@@ -15,11 +15,40 @@ use rust_statement_spacing_core::{
 
 fn make_unit(
     node: &SyntaxNode,
-    semantics: Option<&SemanticIndex>,
+    semantics: Option<&PreparedSemantics<'_>>,
     test_statements: Option<usize>,
     protection: &mut Protection,
 ) -> Unit {
     let code = code_range(node);
+    if is_item(node)
+        && !(node.kind() == SyntaxKind::MACRO_CALL
+            && test_statements.is_some()
+            && shape::assertion(node)
+            && node
+                .parent()
+                .is_some_and(|parent| return parent.kind() == SyntaxKind::STMT_LIST))
+    {
+        // The planner orders items by kind alone, so their shape and facts are
+        // never consulted.
+        let anchor = semantics.and_then(|s| return s.anchor(code));
+        return Unit {
+            range: range(node),
+            code_range: code,
+            kind: unit_kind(node),
+            shape: Shape::default(),
+            is_tail: false,
+            is_guard: false,
+            is_empty_loop: false,
+            is_loop_exit: false,
+            is_bare_return: false,
+            active: anchor.is_some(),
+            protected: protection.protected(node),
+            facts: Facts::default(),
+            enabled: anchor.map_or(RuleMask::none(), |a| return a.enabled),
+            anchor: anchor.map_or(0, |a| return a.id),
+        };
+    }
+
     let expression = expression_node(node);
     let mut shape = shape::shape(node);
     shape.test_statements = test_statements;
@@ -62,14 +91,22 @@ fn make_unit(
 
     let mut deferred = Vec::new();
     let mut opaque = false;
-    for child in node.descendants() {
+    let mut walk = node.preorder();
+
+    while let Some(event) = walk.next() {
+        let WalkEvent::Enter(child) = event else {
+            continue;
+        };
         opaque |= matches!(
             child.kind(),
             SyntaxKind::MACRO_CALL | SyntaxKind::MACRO_EXPR
         );
 
+        // Nested deferred bodies are covered by the outermost one, and any
+        // deferred body already makes the unit opaque.
         if child != *node && is_deferred(&child) {
             deferred.push(range(&child));
+            walk.skip_subtree();
         }
     }
 
@@ -163,10 +200,35 @@ pub(crate) fn lower(
     source: &str,
     semantics: Option<&SemanticIndex>,
 ) -> SourceModel {
+    let semantics = semantics.map(PreparedSemantics::new);
     let mut model = SourceModel::default();
     let mut protection = Protection::default();
-    for container in root.descendants() {
+    let mut functions: Vec<Option<usize>> = Vec::new();
+    let mut walk = root.preorder();
+
+    while let Some(event) = walk.next() {
+        let container = match event {
+            WalkEvent::Enter(node) => node,
+            WalkEvent::Leave(node) => {
+                if node.kind() == SyntaxKind::FN {
+                    functions.pop();
+                }
+
+                continue;
+            }
+        };
+
         let k = container.kind();
+        if matches!(k, SyntaxKind::TOKEN_TREE | SyntaxKind::MACRO_RULES) {
+            walk.skip_subtree();
+            continue;
+        }
+
+        if k == SyntaxKind::FN {
+            functions.push(shape::test_statements(&container));
+            continue;
+        }
+
         let item_list = matches!(
             k,
             SyntaxKind::SOURCE_FILE
@@ -175,11 +237,11 @@ pub(crate) fn lower(
                 | SyntaxKind::EXTERN_ITEM_LIST
         );
 
-        if (k != SyntaxKind::STMT_LIST && !item_list) || inside_token_tree(&container) {
+        if k != SyntaxKind::STMT_LIST && !item_list {
             continue;
         }
 
-        let test_statements = shape::test_statements(&container);
+        let test_statements = functions.last().copied().flatten();
         let mut units: Vec<_> = container
             .children()
             .filter(|node| {
@@ -189,7 +251,7 @@ pub(crate) fn lower(
                 return is_unit(node);
             })
             .map(|node| {
-                let unit = make_unit(&node, semantics, test_statements, &mut protection);
+                let unit = make_unit(&node, semantics.as_ref(), test_statements, &mut protection);
                 if unit.active && !unit.protected && unit.enabled.has(Rule::Layout) {
                     for attribute in node
                         .children()

@@ -36,35 +36,46 @@ pub(crate) fn intersects(a: &BTreeSet<Place>, b: &BTreeSet<Place>, mode: SelfFie
     });
 }
 
-pub(crate) fn outputs(facts: &Facts) -> BTreeSet<Place> {
-    return facts
-        .definitions
+pub(crate) fn set_overlaps_place(set: &BTreeSet<Place>, place: &Place, mode: SelfFields) -> bool {
+    return set
         .iter()
-        .chain(&facts.writes)
-        .chain(&facts.mutating_receivers)
-        .cloned()
-        .collect();
+        .any(|member| return places_overlap(member, place, mode));
+}
+
+pub(crate) fn has_outputs(facts: &Facts) -> bool {
+    return !facts.definitions.is_empty()
+        || !facts.writes.is_empty()
+        || !facts.mutating_receivers.is_empty();
+}
+
+pub(crate) fn place_overlaps_outputs(facts: &Facts, place: &Place, mode: SelfFields) -> bool {
+    return set_overlaps_place(&facts.definitions, place, mode)
+        || set_overlaps_place(&facts.writes, place, mode)
+        || set_overlaps_place(&facts.mutating_receivers, place, mode);
+}
+
+pub(crate) fn intersects_outputs(
+    facts: &Facts,
+    places: &BTreeSet<Place>,
+    mode: SelfFields,
+) -> bool {
+    return intersects(&facts.definitions, places, mode)
+        || intersects(&facts.writes, places, mode)
+        || intersects(&facts.mutating_receivers, places, mode);
 }
 
 pub(crate) fn direct_producer(a: &Facts, b: &Facts, settings: &Grouping) -> bool {
-    return a.known && b.known && intersects(&outputs(a), &b.reads, settings.self_fields);
+    return a.known && b.known && intersects_outputs(a, &b.reads, settings.self_fields);
 }
 
-pub(crate) fn merges_flows(
-    a: &Facts,
-    b: &Facts,
-    earlier: &BTreeSet<Place>,
-    mode: SelfFields,
-) -> bool {
-    let mut flow = a.definitions.clone();
-    flow.extend(a.reads.iter().cloned());
-    flow.extend(a.writes.iter().cloned());
-
-    let single = |read: &Place| return BTreeSet::from([read.clone()]);
-
+pub(crate) fn merges_flows(a: &Facts, b: &Facts, earlier: &[Unit], mode: SelfFields) -> bool {
     return b.reads.iter().any(|read| {
-        return header_covered_by(earlier, &single(read), mode)
-            && !header_covered_by(&flow, &single(read), mode);
+        return earlier
+            .iter()
+            .any(|unit| return set_overlaps_place(&unit.facts.definitions, read, mode))
+            && !set_overlaps_place(&a.definitions, read, mode)
+            && !set_overlaps_place(&a.reads, read, mode)
+            && !set_overlaps_place(&a.writes, read, mode);
     });
 }
 
@@ -73,22 +84,22 @@ pub(crate) fn unique_feeder_before(units: &[Unit], edge: usize, mode: SelfFields
         return false;
     };
     let inputs = if after.kind == UnitKind::Control {
-        after.facts.header_reads.clone()
+        &after.facts.header_reads
     } else {
-        after.facts.reads.clone()
+        &after.facts.reads
     };
 
     let Some(prefix) = units.get(..edge.saturating_add(1)) else {
         return false;
     };
 
-    if !intersects(&before.facts.definitions, &inputs, mode) {
+    if !intersects(&before.facts.definitions, inputs, mode) {
         return false;
     }
 
     let feeders = prefix
         .iter()
-        .filter(|unit| return intersects(&unit.facts.definitions, &inputs, mode))
+        .filter(|unit| return intersects(&unit.facts.definitions, inputs, mode))
         .count();
     return feeders == 1;
 }
@@ -133,7 +144,7 @@ pub(crate) fn relationship(a: &Facts, b: &Facts, settings: &Grouping) -> Relatio
     }
 
     if direct_producer(a, b, settings)
-        || intersects(&outputs(b), &a.reads, settings.self_fields)
+        || intersects_outputs(b, &a.reads, settings.self_fields)
         || (settings.same_receiver && intersects(&a.receivers, &b.receivers, settings.self_fields))
         || (settings.shared_inputs && intersects(&a.reads, &b.reads, settings.self_fields))
         || (settings.same_object && same_object(a, b, settings))
@@ -145,16 +156,12 @@ pub(crate) fn relationship(a: &Facts, b: &Facts, settings: &Grouping) -> Relatio
     return Relationship::Unrelated;
 }
 
-pub(crate) fn control_inputs(facts: &Facts, mode: UseIn) -> BTreeSet<Place> {
-    let mut inputs = facts.header_reads.clone();
-
-    match mode {
-        UseIn::Header => {}
-        UseIn::HeaderOrFirstBodyStatement => inputs.extend(facts.first_body_reads.clone()),
-        UseIn::WholeBody => inputs.extend(facts.whole_body_reads.clone()),
-    }
-
-    return inputs;
+pub(crate) fn control_inputs(facts: &Facts, mode: UseIn) -> Vec<&BTreeSet<Place>> {
+    return match mode {
+        UseIn::Header => vec![&facts.header_reads],
+        UseIn::HeaderOrFirstBodyStatement => vec![&facts.header_reads, &facts.first_body_reads],
+        UseIn::WholeBody => vec![&facts.header_reads, &facts.whole_body_reads],
+    };
 }
 
 pub(crate) fn header_covered_by(

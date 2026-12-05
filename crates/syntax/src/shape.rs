@@ -74,7 +74,7 @@ fn handler(mut node: SyntaxNode) -> Option<String> {
     }
 }
 
-fn assertion(node: &SyntaxNode) -> bool {
+pub(crate) fn assertion(node: &SyntaxNode) -> bool {
     let call = ast::MacroCall::cast(node.clone()).or_else(|| {
         return node.children().find_map(ast::MacroCall::cast);
     });
@@ -82,19 +82,20 @@ fn assertion(node: &SyntaxNode) -> bool {
     let Some(path) = call.and_then(|call| return call.path()) else {
         return false;
     };
-
-    return matches!(
-        path.syntax().text().to_string().as_str(),
-        "assert"
-            | "assert_eq"
-            | "assert_ne"
-            | "std::assert"
-            | "std::assert_eq"
-            | "std::assert_ne"
-            | "core::assert"
-            | "core::assert_eq"
-            | "core::assert_ne"
-    );
+    let text = path.syntax().text();
+    return [
+        "assert",
+        "assert_eq",
+        "assert_ne",
+        "std::assert",
+        "std::assert_eq",
+        "std::assert_ne",
+        "core::assert",
+        "core::assert_eq",
+        "core::assert_ne",
+    ]
+    .iter()
+    .any(|name| return text == *name);
 }
 
 fn pins_value(root: &SyntaxNode) -> bool {
@@ -104,15 +105,17 @@ fn pins_value(root: &SyntaxNode) -> bool {
         return false;
     };
     if !call.path().is_some_and(|path| {
-        return matches!(
-            path.syntax().text().to_string().as_str(),
-            "assert_eq"
-                | "assert_ne"
-                | "std::assert_eq"
-                | "std::assert_ne"
-                | "core::assert_eq"
-                | "core::assert_ne"
-        );
+        let text = path.syntax().text();
+        return [
+            "assert_eq",
+            "assert_ne",
+            "std::assert_eq",
+            "std::assert_ne",
+            "core::assert_eq",
+            "core::assert_ne",
+        ]
+        .iter()
+        .any(|name| return text == *name);
     }) {
         return false;
     }
@@ -167,7 +170,11 @@ fn is_size_named(argument: &str) -> bool {
     }
     return ["len", "count", "counts", "byte", "bytes", "size", "entries"]
         .iter()
-        .any(|word| return name == *word || name.ends_with(&format!("_{word}")));
+        .any(|word| {
+            return name
+                .strip_suffix(word)
+                .is_some_and(|rest| return rest.is_empty() || rest.ends_with('_'));
+        });
 }
 
 fn extraction(node: &SyntaxNode) -> bool {
@@ -198,11 +205,7 @@ fn extraction(node: &SyntaxNode) -> bool {
     }
 }
 
-pub(crate) fn test_statements(container: &SyntaxNode) -> Option<usize> {
-    let function = container
-        .ancestors()
-        .find(|node| return node.kind() == SyntaxKind::FN)?;
-
+pub(crate) fn test_statements(function: &SyntaxNode) -> Option<usize> {
     let test = function
         .children()
         .filter(|node| return node.kind() == SyntaxKind::ATTR)
