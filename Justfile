@@ -46,7 +46,8 @@ coverage:
     cargo llvm-cov --no-report nextest --workspace --all-features --ignore-default-filter
     eval "$(cargo llvm-cov show-env --sh)"
     cargo test --workspace --all-features --doc
-    cargo llvm-cov report --package '*' --all-features
+    printf '\n'
+    cargo llvm-cov report --package '*'
 
 # Build a debug version
 build:
@@ -69,6 +70,7 @@ deny:
 
 # Remove generated output and caches
 clean: (remove "coverage" "lcov.info" "*.profraw" "validation-output" ".ruff_cache" "lint/target" "fuzz/target" "**/__pycache__" "target/llvm-cov-target")
+    @printf '\n'
     @cargo clean
 
 # Run the commit checks
@@ -201,7 +203,7 @@ run-checks +steps:
         if [[ -t 1 ]]; then run=(script -qefc "${run[*]@Q}" /dev/null); fi
         if "${run[@]}" < /dev/null > "$log" 2>&1; then status=ok; else status=FAIL; failed+=("$step"); fi
         printf '%-4s  %7.1fs\n' "$status" "$(LC_NUMERIC=C awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { print b - a }')"
-        if [[ "$status" == FAIL ]]; then sed 's/\r$//; s/^/    /' "$log"; fi
+        if [[ "$status" == FAIL ]]; then sed 's/\r$//; s/^/    /' "$log"; printf '\n'; fi
     done
     if (( ${#failed[@]} )); then printf '%d of %d failed: %s\n' "${#failed[@]}" "$#" "${failed[*]}"; exit 1; fi
     printf 'all %d passed\n' "$#"
