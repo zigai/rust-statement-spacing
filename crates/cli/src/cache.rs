@@ -1394,11 +1394,30 @@ mod tests {
     use super::*;
     use crate::protocol::{Collector, crate_classes};
     use crate::workspace::FileState;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
     use std::slice;
     use std::time::Duration;
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+    };
 
     const COMPILER: &str = "rustc 1.0.0-nightly\ncommit-hash: fixture\n";
     const SOURCE: &[u8] = b"fn one() {\n    let a = 1;\n    run(a);\n}\n";
+
+    fn set_directory_modified(directory: &Path, time: SystemTime) -> Result<()> {
+        let mut options = fs::File::options();
+        options.read(true);
+        // Windows opens a directory handle only with backup semantics, and setting its
+        // timestamps needs write-attributes access.
+        #[cfg(windows)]
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        options.open(directory)?.set_modified(time)?;
+        return Ok(());
+    }
 
     struct Fixture {
         _temporary: tempfile::TempDir,
@@ -2569,7 +2588,7 @@ mod tests {
             fs::create_dir_all(&directory)?;
 
             let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + index as u64);
-            fs::File::open(&directory)?.set_modified(time)?;
+            set_directory_modified(&directory, time)?;
         }
 
         let rebuilt = unit("demo", "lib", false);
