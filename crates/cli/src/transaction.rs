@@ -4,7 +4,7 @@ use crate::workspace::{
     FileState, GitIgnoreStack, Snapshot, assert_no_symlink, assert_snapshot, digest, read_regular,
     safe_relative,
 };
-use crate::{Result, failure};
+use crate::{Error as CliError, Result, failure};
 #[cfg(unix)]
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
 #[cfg(unix)]
@@ -20,6 +20,25 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+struct CommitError {
+    message: String,
+    primary: CliError,
+    _rollback: Option<CliError>,
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        return f.write_str(&self.message);
+    }
+}
+
+impl std::error::Error for CommitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        return Some(self.primary.as_ref());
+    }
+}
 
 #[cfg(unix)]
 fn fsync_dir(directory: &Path) -> Result<()> {
@@ -493,16 +512,25 @@ pub(crate) fn commit(
     if let Err(error) = result {
         match rollback(root, &journal_dir) {
             Err(rollback_error) => {
-                return Err(failure(format!(
-                    "commit failed ({error}); recovery also failed ({rollback_error}); durable backups remain at {}",
+                let message = format!(
+                    "commit failed; recovery also failed ({rollback_error}); durable backups remain at {}",
                     journal_dir.display()
-                )));
+                );
+                return Err(Box::new(CommitError {
+                    message,
+                    primary: error,
+                    _rollback: Some(rollback_error),
+                }));
             }
             Ok(conflicts) if !conflicts.is_empty() => {
-                return Err(failure(format!(
-                    "commit failed ({error}); newer editor changes were preserved in {conflicts:?}; recover original content from {}",
-                    journal_dir.display()
-                )));
+                return Err(Box::new(CommitError {
+                    message: format!(
+                        "commit failed; newer editor changes were preserved in {conflicts:?}; recover original content from {}",
+                        journal_dir.display()
+                    ),
+                    primary: error,
+                    _rollback: None,
+                }));
             }
             Ok(_) => return Err(error),
         }

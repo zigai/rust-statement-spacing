@@ -57,7 +57,22 @@ fn cancellation_state() -> MutexGuard<'static, Cancellation> {
     return CANCELLATION.lock().unwrap_or_else(PoisonError::into_inner);
 }
 
-static EXECUTOR: LazyLock<StdResult<Executor, String>> = LazyLock::new(new_executor);
+#[derive(Debug, Clone)]
+struct SharedIoError(std::sync::Arc<io::Error>);
+
+impl std::fmt::Display for SharedIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        return self.0.fmt(f);
+    }
+}
+
+impl std::error::Error for SharedIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        return self.0.source();
+    }
+}
+
+static EXECUTOR: LazyLock<StdResult<Executor, SharedIoError>> = LazyLock::new(new_executor);
 
 // The CLI owns this process-lifetime runtime and its single signal listener.
 struct Executor {
@@ -65,12 +80,12 @@ struct Executor {
     _signals: JoinHandle<()>,
 }
 
-fn new_executor() -> StdResult<Executor, String> {
+fn new_executor() -> StdResult<Executor, SharedIoError> {
     let runtime = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
-        .map_err(|error| return error.to_string())?;
+        .map_err(|error| return SharedIoError(std::sync::Arc::new(error)))?;
 
     let signals = {
         let _entered = runtime.enter();
@@ -98,9 +113,7 @@ fn new_executor() -> StdResult<Executor, String> {
 
 fn executor() -> Result<&'static Executor> {
     return EXECUTOR.as_ref().map_err(|error| {
-        return failure(format!(
-            "could not initialize process cancellation: {error}"
-        ));
+        return failure_with_source("could not initialize process cancellation", error.clone());
     });
 }
 
@@ -459,9 +472,9 @@ impl Driver {
                 }
             }
 
-            let mut child = command
-                .spawn()
-                .map_err(|error| return failure(format!("could not execute {program}: {error}")))?;
+            let mut child = command.spawn().map_err(|error| {
+                return failure_with_source(format!("could not execute {program}"), error);
+            })?;
             #[cfg(unix)]
             let pid = child
                 .id()
@@ -511,7 +524,10 @@ impl Driver {
                 if let Some(result) = outcome {
                     result
                         .map_err(|error| {
-                            return failure(format!("could not execute {program}: {error}"));
+                            return failure_with_source(
+                                format!("could not execute {program}"),
+                                error,
+                            );
                         })?
                         .0
                 } else {
@@ -526,9 +542,10 @@ impl Driver {
                             let kill_error = terminate_group(pid, Signal::KILL).err();
                             // Reap the child and drain both pipes, including inherited descendant pipes.
                             communication.await.map_err(|error| {
-                                return failure(format!(
-                                    "could not reap terminated command: {error}"
-                                ));
+                                return failure_with_source(
+                                    "could not reap terminated command",
+                                    error,
+                                );
                             })?;
 
                             if let Some(error) = kill_error {
@@ -554,7 +571,7 @@ impl Driver {
                     {
                         let term_result = job.terminate();
                         communication.await.map_err(|error| {
-                            failure(format!("could not reap terminated command: {error}"))
+                            return failure_with_source("could not reap terminated command", error);
                         })?;
                         if interrupted() {
                             return Err(Interrupted.into());

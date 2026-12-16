@@ -416,8 +416,9 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn canonical(path: &Path) -> Result<PathBuf> {
-    let resolved = fs::canonicalize(path)
-        .map_err(|error| return failure(format!("cannot resolve {}: {error}", path.display())))?;
+    let resolved = fs::canonicalize(path).map_err(|error| {
+        return failure_with_source(format!("cannot resolve {}", path.display()), error);
+    })?;
     #[cfg(windows)]
     {
         let path_str = resolved.to_str().unwrap_or("");
@@ -1251,16 +1252,10 @@ fn validate_manifest_value(path: &Path, value: &toml::Value) -> Result<()> {
 
 fn validate_manifest(path: &Path, bytes: &[u8]) -> Result<()> {
     let document = str::from_utf8(bytes).map_err(|error| {
-        return failure(format!(
-            "invalid Cargo manifest {}: {error}",
-            path.display()
-        ));
+        return failure_with_source(format!("invalid Cargo manifest {}", path.display()), error);
     })?;
     let value = toml::from_str(document).map_err(|error| {
-        return failure(format!(
-            "invalid Cargo manifest {}: {error}",
-            path.display()
-        ));
+        return failure_with_source(format!("invalid Cargo manifest {}", path.display()), error);
     })?;
     return validate_manifest_value(path, &value);
 }
