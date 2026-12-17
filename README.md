@@ -227,4 +227,4 @@ fn setup_state() {
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+[Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
